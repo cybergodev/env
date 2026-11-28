@@ -456,6 +456,11 @@ func TestParseValueBytes(t *testing.T) {
 		// final byte be the quote).
 		{"double quoted with trailing comment", `"value" # comment`, "value", false},
 		{"single quoted keeps interior hash", `'lit # not a comment'`, "lit # not a comment", false},
+		// PIN (POSIX semantics, matched by the YAML lexer): a doubled quote
+		// inside single quotes folds into one literal quote.
+		{"single quoted doubled quote folds", `'it''s'`, "it's", false},
+		{"single quoted trailing doubled quote folds", `'a'''`, "a'", false},
+		{"unterminated after folded quote still errors", `'it's'`, "", true},
 		{"junk after closing quote errors", `"value" x`, "", true},
 		{"comment glued to closing quote errors", `"value"#c`, "", true},
 	}
@@ -530,6 +535,11 @@ func TestParseSingleQuotedBytes(t *testing.T) {
 		{"empty quotes", "''", "", false},
 		// Single-quoted values do not process escape sequences: \n stays literal.
 		{"no escape processing", `'line1\nline2'`, "line1\\nline2", false},
+		// Doubled quotes fold into one literal quote (POSIX shell semantics,
+		// matched by the YAML lexer).
+		{"doubled quote folds", "'it''s'", "it's", false},
+		{"multiple doubled quotes fold", "'a''b''c'", "a'b'c", false},
+		{"fold plus literal content", "'quote: '''", "quote: '", false},
 		{"too short", "'", "", true},
 		{"missing closing quote", "'hello", "", true},
 	}

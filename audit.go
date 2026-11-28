@@ -52,8 +52,10 @@ type JSONAuditHandler = internal.JSONHandler
 // NewJSONAuditHandler creates a new JSONAuditHandler that writes audit events
 // as JSON lines to the provided writer.
 //
-// OWNERSHIP: the handler takes ownership of w — Loader.Close closes it, so
-// pass a dedicated file handle, never a shared stream like os.Stdout/os.Stderr.
+// OWNERSHIP: the handler takes ownership of w — Loader.Close (and
+// YAMLDecoder.Close) close it, so pass a dedicated file handle, never a
+// shared stream like os.Stdout/os.Stderr. The one-shot parse APIs
+// (UnmarshalMapWithConfig, UnmarshalYAMLDocumentsWithConfig) never close it.
 // MASKING: the Auditor masks event keys before delivery; events constructed
 // directly and logged through Log bypass that masking and are written as-is.
 //

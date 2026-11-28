@@ -8,6 +8,8 @@ package env
 
 import (
 	"regexp"
+
+	"github.com/cybergodev/env/internal"
 )
 
 // DefaultKeyPattern is the default pattern for valid keys.
@@ -83,3 +85,17 @@ var defaultForbiddenKeysSlice = []string{
 	"SYSTEMROOT",
 	"WINDIR",
 }
+
+// defaultForbiddenSet is the prebuilt uppercase lookup set of
+// defaultForbiddenKeysSlice, shared read-only by every factory-built
+// validator with no custom ForbiddenKeys: building the ~100-entry map per
+// New/one-shot-parse construction cost an allocation-heavy walk on a path
+// Loaders pay once and the one-shot parse APIs pay on every call. The
+// Validator only reads the map, and nothing writes it after this init.
+var defaultForbiddenSet = func() map[string]bool {
+	set := make(map[string]bool, len(defaultForbiddenKeysSlice))
+	for _, k := range defaultForbiddenKeysSlice {
+		set[internal.ToUpperASCII(k)] = true
+	}
+	return set
+}()

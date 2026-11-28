@@ -380,6 +380,43 @@ func TestReadAllInto(t *testing.T) {
 			t.Errorf("partial data = %q, want %q", data, secret)
 		}
 	})
+
+	// SEC-003 + SEC-008: a panicking user Read surfaces as an error carrying
+	// the same partially-filled buffer. The recover runs while the running
+	// slice is still reachable, so the caller's putReaderBuffer clears the
+	// secret-bearing contents instead of losing the array un-wiped to GC —
+	// the pre-fix containment layer converted the panic but dropped the
+	// buffer entirely.
+	t.Run("panicking reader surfaces error with partial buffer", func(t *testing.T) {
+		secret := []byte("PASSWORD=supersecret-value")
+		buf := make([]byte, 0, 64)
+
+		data, err := readAllInto(buf, &panickingPartialReader{data: secret})
+		if err == nil || !strings.Contains(err.Error(), "panicked") {
+			t.Fatalf("readAllInto(panicking reader) error = %v, want contained panic error", err)
+		}
+		if data == nil {
+			t.Fatal("readAllInto() returned nil buffer on panic; caller cannot clear pooled memory")
+		}
+		if string(data) != string(secret) {
+			t.Errorf("partial data = %q, want %q", data, secret)
+		}
+	})
+}
+
+// panickingPartialReader delivers data once, then panics — a user reader
+// whose Read fails by panicking after a partial transfer.
+type panickingPartialReader struct {
+	data []byte
+	done bool
+}
+
+func (r *panickingPartialReader) Read(p []byte) (int, error) {
+	if r.done {
+		panic("reader boom")
+	}
+	r.done = true
+	return copy(p, r.data), nil
 }
 
 // TestReaderBufferPool_Boundary covers the defensive paths of the structured

@@ -1,7 +1,7 @@
 # Env - Go 环境变量管理库
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/cybergodev/env.svg)](https://pkg.go.dev/github.com/cybergodev/env)
-[![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/security-policy-blue.svg)](docs/SECURITY.md)
 [![Thread Safe](https://img.shields.io/badge/thread%20safe-%E2%9C%93-brightgreen.svg)](docs/CONCURRENCY_SAFETY.md)
@@ -36,7 +36,7 @@
 go get github.com/cybergodev/env
 ```
 
-**要求：** Go 1.25+
+**要求：** Go 1.26+
 
 ---
 
@@ -347,6 +347,10 @@ DEBUG=true
 MESSAGE="Hello World"
 SINGLE='单引号也可以'
 
+# 单引号内连续两个引号折叠为一个字面引号
+# （POSIX shell 语义，与本库 YAML 词法器一致）
+APOSTROPHE='it''s'                # it's
+
 # 变量展开
 HOST=localhost
 URL=${HOST}:${PORT:-443}
@@ -368,6 +372,10 @@ env.GetInt("database.port")       // 5432
 env.GetSlice[int]("ports")        // [8080, 8081]
 // 也可以用: DATABASE_HOST, DATABASE_PORT
 ```
+
+> **空对象键会被拒绝。** 空键（`{"": "v"}`）没有可存储的扁平名——在文档根上
+> 该条目会静默消失，其下的映射会把子键并入根命名空间——因此 JSON 与行内
+> flow 集合对任意深度的空键均以解析错误拒绝，与 YAML 块解析器保持一致。
 
 ### YAML（自动扁平化）
 
@@ -403,6 +411,12 @@ ports: [8080, 8081]
 >
 > - **序列**两种合法布局都支持——键自身缩进处的 `- a`（零缩进形式），
 >   以及嵌套键更深层列上的 `- a`——分别展开为 `LIST_0`、`NESTED_LIST_0` 等。
+>   块序列的短横线**不能与键同行**（`key: - item`）：真正的 YAML 拒绝这种布局，
+>   本解析器同样报错——请把短横线放到下一行。
+> - **制表符不能用于缩进。** YAML 只允许制表符作为行内 token 之间的分隔
+>   （`key:` 之后、短横线之后），不允许作为缩进；制表符缩进的内容行会被拒绝，
+>   而不是按某个宽度近似去嵌套（那样会与所有真正的 YAML 解析器不一致）。
+>   块标量内容中的制表符仍按原文保留。
 > - **`...`（文档结束符）** 可以使用；单个文件中出现**第二个 `---` 会被拒绝**
 >   （每文件一个文档）；多文档流请用 `UnmarshalYAMLDocuments`，它按文档返回
 >   扁平化后的键值映射。
@@ -552,10 +566,17 @@ defer secret.Release()
 | `Length()` | 获取值长度（不暴露值本身） |
 | `Masked()` | 获取掩码表示用于日志 |
 | `Close()` | 清零内存，不归还到池 |
-| `Release()` | 清零内存并归还到池 |
+| `Release()` | 清零内存并归还到池（指针生命周期注意事项见下） |
 | `IsClosed()` | 检查是否已关闭 |
 | `IsMemoryLocked()` | 检查内存是否受保护（防止交换到磁盘） |
 | `MemoryLockError()` | 获取内存锁定失败的错误信息 |
+
+> **`Release()` 指针生命周期注意事项。** `Release()` 会把清零后的对象归还到
+> 内部池以便复用。在 `Release` 之后仍被保留的指针，可能被之后的
+> `NewSecureValue`/`GetSecure` 再次发放并用**另一个**密钥重新初始化——此时通过
+> 悬垂指针读取到的是别人的值。凡无法保证指针生命周期的场景请改用 `Close()`
+> （清零但不归还池）；绝不把 SecureValue 指针共享到持有其释放权的作用域之外。
+> 参见 [docs/SECURITY.md](docs/SECURITY.md)。
 | `MarshalJSON()` / `MarshalText()` | 受控序列化输出——基于反射的序列化器（`json.Marshal`、文本编码器）拿不到明文 |
 
 ---
@@ -664,10 +685,11 @@ api_key, apikey, access_key, secret_key, private_key,
 private, auth, session, cookie,
 encryption_key, signing_key, connection_string,
 database_url, db_password, ssn, credit_card,
-mnemonic, seed, recovery, wallet, service_account
+mnemonic, seed, recovery, wallet, service_account,
+authorization
 ```
 
-> **注意：** 以上为代表性子集，完整列表包含 50 个模式。
+> **注意：** 以上为代表性子集，完整列表包含 51 个模式。
 > 匹配不区分大小写；绝大多数模式按子串匹配（例如 `MY_API_KEY` 因包含 `API_KEY` 而匹配），
 > 但 `AUTH`、`PAN`、`PWD`、`USERNAME` 四个短模式仅在标识符边界匹配，
 > 因此 `AUTHOR`、`EXPAND` 这类键不会被误判为敏感。
@@ -954,7 +976,7 @@ if sv.IsMemoryLocked() {
 
 **要求：**
 - **Unix**: 需要 `CAP_IPC_LOCK` 权限或 root 权限
-- **Windows**: 需要 `SE_LOCK_MEMORY_NAME` 权限
+- **Windows**: 无需特殊权限；`VirtualLock` 受进程最小工作集大小限制
 
 ---
 

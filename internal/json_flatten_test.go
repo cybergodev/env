@@ -69,6 +69,38 @@ func TestFlattenJSON(t *testing.T) {
 			wantJSONErr: true,
 		},
 		{
+			// An empty object key has no storable flat name: at the root a
+			// scalar entry would silently vanish and a map entry's children
+			// would merge into the root namespace. Rejected loudly, matching
+			// the YAML parser's empty-mapping-key rejection.
+			name:        "root empty key scalar rejects document",
+			input:       `{"": "v"}`,
+			cfg:         defaultJSONCfg(),
+			wantErr:     true,
+			wantJSONErr: true,
+		},
+		{
+			name:        "root empty key map rejects document",
+			input:       `{"": {"a": 1}}`,
+			cfg:         defaultJSONCfg(),
+			wantErr:     true,
+			wantJSONErr: true,
+		},
+		{
+			name:        "root empty key array rejects document",
+			input:       `{"": ["x"]}`,
+			cfg:         defaultJSONCfg(),
+			wantErr:     true,
+			wantJSONErr: true,
+		},
+		{
+			name:        "nested empty key rejects document",
+			input:       `{"a": {"": 1}}`,
+			cfg:         defaultJSONCfg(),
+			wantErr:     true,
+			wantJSONErr: true,
+		},
+		{
 			name:        "duplicate-key error policy pre-scan rejects",
 			input:       `{"KEY": 1, "KEY": 2}`,
 			cfg:         dupError,
@@ -450,6 +482,41 @@ func TestFlattenJSON(t *testing.T) {
 				tt.check(t, result)
 			}
 		})
+	}
+}
+
+// ============================================================================
+// Empty-Key Rejection Tests (JSON)
+// ============================================================================
+
+// TestFlattenJSON_EmptyKeyMessage pins the empty-key error wording, the
+// location context (root vs under a named parent), and the JSONError typing,
+// so the rejection cannot regress into a silent drop or re-parenting.
+func TestFlattenJSON_EmptyKeyMessage(t *testing.T) {
+	_, err := FlattenJSON([]byte(`{"": "v"}`), defaultJSONCfg())
+	if err == nil {
+		t.Fatal(`FlattenJSON({"": "v"}) error = nil, want empty-key rejection`)
+	}
+	var jsonErr *JSONError
+	if !errors.As(err, &jsonErr) {
+		t.Fatalf("error type = %T, want *JSONError", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, `empty object key at the document root`) {
+		t.Errorf("root error = %q, want the document-root location", msg)
+	}
+
+	_, err = FlattenJSON([]byte(`{"a": {"": 1}}`), defaultJSONCfg())
+	if err == nil {
+		t.Fatal(`FlattenJSON({"a": {"": 1}}) error = nil, want empty-key rejection`)
+	}
+	if !errors.As(err, &jsonErr) {
+		t.Fatalf("error type = %T, want *JSONError", err)
+	}
+	if jsonErr.Path != "A" {
+		t.Errorf("nested error Path = %q, want the parent flat key %q", jsonErr.Path, "A")
+	}
+	if msg := err.Error(); !strings.Contains(msg, `empty object key under "A"`) {
+		t.Errorf("nested error = %q, want the under-parent location", msg)
 	}
 }
 

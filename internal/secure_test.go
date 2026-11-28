@@ -2,6 +2,7 @@ package internal
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -177,6 +178,43 @@ func TestSecureReaderErrorPersisted(t *testing.T) {
 			t.Errorf("subsequent Read error = %v, want persisted ErrLineTooLong", err)
 		}
 	})
+
+	// PIN: a non-EOF failure from the wrapped reader latches like every
+	// other terminal state. The failing reader succeeds once and then
+	// returns data on later calls — exactly the non-repeatable shape whose
+	// error a fall-through Read previously dropped, re-invoking the wrapped
+	// reader as if nothing had failed.
+	t.Run("wrapped-reader error persisted", func(t *testing.T) {
+		wantErr := errors.New("flaky backend")
+		reader := NewSecureReader(&flakyReader{err: wantErr}, 1024, 1024)
+
+		buf := make([]byte, 8)
+		if _, err := reader.Read(buf); err != wantErr {
+			t.Fatalf("first Read error = %v, want %v", err, wantErr)
+		}
+		if _, err := reader.Read(buf); err != wantErr {
+			t.Errorf("subsequent Read error = %v, want persisted %v", err, wantErr)
+		}
+	})
+}
+
+// flakyReader fails its first Read with err, then keeps delivering data —
+// an io.Reader whose failure is not repeatable, the worst case for
+// unlatched error state.
+type flakyReader struct {
+	err     error
+	failed  bool
+	payload string
+}
+
+func (f *flakyReader) Read(p []byte) (int, error) {
+	if !f.failed {
+		f.failed = true
+		return 0, f.err
+	}
+	n := copy(p, f.payload)
+	f.payload = f.payload[n:]
+	return n, nil
 }
 
 // TestSecureReader_BytesDelivered covers the BytesDelivered accessor: after

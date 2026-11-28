@@ -390,19 +390,21 @@ func GetSliceFrom[T sliceElement](loader *Loader, key string, defaultValue ...[]
 	return firstOrZero(defaultValue...)
 }
 
-// getSliceFromIndexedKeys tries to get a slice from indexed keys for a specific base key.
-// It reports found=true only when this base key produced a slice: indexed keys
-// were collected, or a comma-separated value exists (even one that parses to
-// nil or falls back to the default). A pure miss returns (nil, false) so the
-// caller keeps probing the remaining candidate base keys — returning the
-// default here instead would short-circuit GetSliceFrom's candidate loop and
-// shadow data stored under a later candidate.
 // getSliceFromIndexedKeys assembles a slice from indexed keys (KEY_0,
-// KEY_1, ...). Elements that fail element-type parsing are skipped (each
-// failure is audit-logged); consequently a base key whose indexed keys ALL
-// fail to parse reports a miss, falling through to the comma-separated
-// candidate and ultimately the caller's default — the per-element skips are
-// never surfaced as an error.
+// KEY_1, ...) for a specific base key, falling back to the base key's
+// comma-separated value. Elements that fail element-type parsing are
+// skipped (each failure is audit-logged); consequently a base key whose
+// indexed keys ALL fail to parse reports a miss, falling through to the
+// comma-separated candidate and ultimately the caller's default — the
+// per-element skips are never surfaced as an error.
+//
+// It reports found=true only when this base key produced a slice: indexed
+// keys were collected, or a comma-separated value exists (even one that
+// parses to nil or falls back to the default). A pure miss returns
+// (nil, false) so the caller keeps probing the remaining candidate base
+// keys — returning the default here instead would short-circuit
+// GetSliceFrom's candidate loop and shadow data stored under a later
+// candidate.
 func getSliceFromIndexedKeys[T sliceElement](loader *Loader, baseKey string, defaultValue [][]T) ([]T, bool) {
 	// Collect values from indexed keys: KEY_0, KEY_1, KEY_2, ...
 	// SECURITY: Add maximum slice size limit to prevent DoS via infinite loop.

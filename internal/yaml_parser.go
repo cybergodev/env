@@ -300,9 +300,20 @@ func (p *Parser) parseMap(depth, expectedIndent int) (*Value, error) {
 		// handful of root keys, and a token-proportional hint over-allocated
 		// exactly those documents, whose near-empty root then retained its
 		// oversized backing in the value pool across parses.
+		//
+		// The scan is bounded to THIS document (from p.pos to the next
+		// document separator): a document's root keys cannot follow its own
+		// separator, and the whole-stream scan made multi-document parsing
+		// quadratic — every document's parseMap re-walked every token in
+		// the stream, and the cross-document count inflated each root map's
+		// allocation past the pool-retention gate's len proxy.
 		rootKeys := 0
-		for i := range p.tokens {
-			if p.tokens[i].Type == TokenKey && p.tokens[i].Indent == 0 {
+		for i := p.pos; i < len(p.tokens); i++ {
+			t := p.tokens[i]
+			if t.Type == TokenDocumentStart || t.Type == TokenDocumentEnd {
+				break
+			}
+			if t.Type == TokenKey && t.Indent == 0 {
 				rootKeys++
 			}
 		}

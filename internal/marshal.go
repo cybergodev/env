@@ -327,14 +327,22 @@ func marshalStruct(v interface{}, prefix string, depth int) (map[string]string, 
 // Recursion is bounded by maxStructNestingDepth: a self-referential struct
 // type returns a *MarshalError instead of recursing (and allocating) forever.
 func StructInto(data map[string]string, val reflect.Value, prefix string) error {
-	return structInto(data, val, prefix, 0)
+	_, err := structInto(data, val, prefix, 0)
+	return err
 }
 
-func structInto(data map[string]string, val reflect.Value, prefix string, depth int) error {
+// structInto recurses over val's fields; matched reports whether any leaf
+// key under this subtree was actually present in data (defaults do not
+// count). The pointer branch uses it to allocate a nil nested-struct
+// pointer only when the input addresses the subtree, so an absent subtree
+// leaves the pointer nil — the encoding/json and yaml.v3 contract, and the
+// mirror of marshalStruct omitting nil pointers (stable round-trip).
+func structInto(data map[string]string, val reflect.Value, prefix string, depth int) (bool, error) {
 	if depth > maxStructNestingDepth {
-		return errStructDepthExceeded(prefix)
+		return false, errStructDepthExceeded(prefix)
 	}
 	typ := val.Type()
+	matched := false
 
 	// Field failures are collected across the whole struct and returned
 	// together as a *TypeError: every remaining field is still populated
@@ -393,8 +401,12 @@ func structInto(data map[string]string, val reflect.Value, prefix string, depth 
 		// TextUnmarshaler branch was unreachable for struct kinds (recursion
 		// walked unexported internals and silently matched nothing).
 		if field.Kind() == reflect.Struct && !implementsTextUnmarshaler(field) {
-			if err := structInto(data, field, nestedPrefix, depth+1); err != nil {
+			m, err := structInto(data, field, nestedPrefix, depth+1)
+			if err != nil {
 				fieldErrs = append(fieldErrs, err)
+			}
+			if m {
+				matched = true
 			}
 			continue
 		}
@@ -403,12 +415,23 @@ func structInto(data map[string]string, val reflect.Value, prefix string, depth 
 		// matches through its pointer method set and is set as a leaf)
 		if field.Kind() == reflect.Pointer {
 			if field.Type().Elem().Kind() == reflect.Struct && !implementsTextUnmarshaler(field) {
-				// Create new struct if needed
+				// Create new struct if needed, but only keep it when the
+				// input actually addresses the subtree: a nil pointer with
+				// no matching key stays nil (json/yaml semantics; the
+				// scratch allocation is undone below).
+				allocated := false
 				if field.IsNil() {
 					field.Set(reflect.New(field.Type().Elem()))
+					allocated = true
 				}
-				if err := structInto(data, field.Elem(), nestedPrefix, depth+1); err != nil {
+				m, err := structInto(data, field.Elem(), nestedPrefix, depth+1)
+				if err != nil {
 					fieldErrs = append(fieldErrs, err)
+				}
+				if m {
+					matched = true
+				} else if allocated {
+					field.Set(reflect.Zero(field.Type()))
 				}
 				continue
 			}
@@ -425,6 +448,8 @@ func structInto(data map[string]string, val reflect.Value, prefix string, depth 
 			} else {
 				continue
 			}
+		} else {
+			matched = true
 		}
 
 		// Set the value
@@ -433,7 +458,7 @@ func structInto(data map[string]string, val reflect.Value, prefix string, depth 
 		}
 	}
 
-	return joinFieldErrors(fieldErrs)
+	return matched, joinFieldErrors(fieldErrs)
 }
 
 // valueToString converts a reflect.Value to a string for env format.
@@ -471,6 +496,17 @@ func valueToString(v reflect.Value) (string, error) {
 			}
 			return string(data), nil
 		}
+	}
+
+	// Interface-kind values the marshaler probes did not catch: unwrap the
+	// dynamic value and render it (an `any` field holding a string/int
+	// previously fell to "unsupported type: interface", failing the whole
+	// marshal). A nil interface renders empty, like a nil pointer.
+	if v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return "", nil
+		}
+		return valueToString(v.Elem())
 	}
 
 	// Handle based on kind
@@ -707,6 +743,21 @@ func setFieldValue(field reflect.Value, value string) error {
 		field.SetFloat(f)
 	case reflect.Slice:
 		return setSliceValue(field, value)
+	case reflect.Interface:
+		// The env grammar is string-based, so an interface field (e.g.
+		// `any`) stores the string itself when the interface admits it —
+		// the unmarshal mirror of valueToString's interface unwrap, keeping
+		// Struct→StructInto round-trips working. A constrained interface
+		// (io.Reader-style) cannot be fabricated from a string and stays
+		// an error rather than a reflect.Set panic on the incompatible type.
+		sv := reflect.ValueOf(value)
+		if !sv.Type().AssignableTo(field.Type()) {
+			return &MarshalError{
+				Field:   "value",
+				Message: fmt.Sprintf("interface type %s cannot hold a string value", field.Type()),
+			}
+		}
+		field.Set(sv)
 	default:
 		return &MarshalError{
 			Field:   "value",

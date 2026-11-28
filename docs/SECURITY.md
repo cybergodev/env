@@ -77,7 +77,8 @@ COMSPEC, PATHEXT, SYSTEMROOT, WINDIR
 The lock and zeroing protect only the `SecureValue`'s internal `[]byte`:
 
 - Every read API that surfaces values as Go strings — `Reveal` on a
-  SecureValue, `All` (the public snapshot of a loader's values; internally
+  SecureValue, the plain lookup family (`Lookup`, `GetString` and the other
+  typed getters), `All` (the public snapshot of a loader's values; internally
   `ToMap`), `GetSecure` (which copies through an intermediate string), and
   `Apply` — produces an immutable string copy that is
   neither locked nor zeroed; it survives until the GC reclaims it, and the
@@ -92,12 +93,20 @@ The lock and zeroing protect only the `SecureValue`'s internal `[]byte`:
 - A window of unlocked memory exists between value creation and the lock
   call, and between unlock and zeroing on reset.
 - mlock/VirtualLock do NOT prevent hibernation files or crash dumps from
-  writing the memory to disk, and on Unix they require the process's
+  writing the memory to disk. On Unix, mlock requires the process's
   locked-memory limit (`ulimit -l` / `CAP_IPC_LOCK`) to be raised for large
-  working sets.
+  working sets; on Windows, VirtualLock needs no special privilege but is
+  bounded by the process's minimum working-set size.
 - Values that pass through variable expansion transit pooled buffers and
   `strings.Builder` scratch that cannot be zeroed; only their pool slots
   are cleared for reuse.
+- `Release()` returns the zeroed SecureValue object to an internal pool for
+  reuse. A pointer retained past its `Release` can be handed to a later
+  `NewSecureValue`/`GetSecure` and re-initialized with a DIFFERENT secret —
+  reads through the stale pointer then return that other value. Use
+  `Close()` instead of `Release()` whenever a pointer's lifetime cannot be
+  guaranteed (it zeroes without pooling); never share a SecureValue pointer
+  beyond the scope that owns its release.
 
 **Masking side channel.** `SecureValue.Masked()` embeds a length —
 `[SECURE:<N> bytes]` — which leaks the length (and rotation) of the secret to

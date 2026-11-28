@@ -114,8 +114,8 @@ func NewSecureValueStrict(value string) (*SecureValue, error) {
 // (shard.mu.Lock → sv.mu.Lock). secureMap.Get deliberately skips sv.mu and
 // reads sv.data under shard.mu.RLock alone, so every writer of sv.data —
 // this method included — MUST be reached through shard.mu.Lock (see the lock
-// analysis on secureMap.Get). Do not add an sv.data write path that is not
-// shard-locked.
+// analysis on secureMap.Get; pinned by TestLoader_ConcurrentSetTwoValueInvariant
+// under -race). Do not add an sv.data write path that is not shard-locked.
 //
 // Memory Locking: If enabled globally, attempts to lock the memory
 // to prevent swapping to disk. Locking failures are handled according
@@ -412,6 +412,9 @@ func (sv *SecureValue) Masked() string {
 
 	// Build without fmt.Sprintf to avoid reflection and interface-boxing overhead.
 	// Format: "[SECURE:<N> bytes<lockStatus>]"
+	// Capacity arithmetic: 8 ("[SECURE:") + 19 (int64 digits) + 6 (" bytes")
+	// + 12 (longest lockStatus, " lock-failed") + 1 (']') = 46 ≤ 48 — grow
+	// buf if a longer lockStatus spelling is ever added.
 	var buf [48]byte
 	n := copy(buf[:], "[SECURE:")
 	n = len(strconv.AppendInt(buf[:n], int64(len(sv.data)), 10))
@@ -518,6 +521,10 @@ func newSecureMap() *secureMap {
 
 // shardMapLocked returns the shard's map, creating it on first use.
 // The caller must already hold shard.mu.
+//
+// No creation hint variant: setShardValues previously pre-sized fresh maps
+// for the batch insert paths and it measurably did not outperform Go's
+// native growth — see setShardValues.
 func shardMapLocked(shard *secureMapShard) map[string]*SecureValue {
 	if shard.values == nil {
 		shard.values = make(map[string]*SecureValue)
@@ -710,6 +717,9 @@ func (sm *secureMap) Has(key string) bool {
 // this read. sv.closed is atomic.Bool, so the Load is safe without sv.mu.
 // This eliminates one RLock/RUnlock pair per Get — the single largest CPU
 // hotspot identified by profiling (23.6% in atomic operations).
+// The invariant is pinned mechanically by TestLoader_ConcurrentSetTwoValueInvariant
+// (concurrent in-place reset vs lock-free read under -race): a writer added
+// outside shard.mu.Lock fails that test's race detector run.
 func (sm *secureMap) Get(key string) (string, bool) {
 	shard := sm.getShard(key)
 	shard.mu.RLock()
@@ -886,5 +896,18 @@ var _ EnvStorage = (*secureMap)(nil)
 //	data := sv.Bytes()
 //	defer env.ClearBytes(data)
 func ClearBytes(b []byte) {
-	clear(b) // Use builtin for efficient zeroing (Go 1.21+)
+	// SECURITY: volatile-style writes through unsafe.Pointer rather than the
+	// clear builtin, matching clearDataLocked's stance so the two wipes
+	// cannot be quoted against each other — the range stays [0, len) (unlike
+	// clearDataLocked's capacity-inclusive wipe) because a caller may hand
+	// in a sub-slice of a buffer it still owns. Today's compiler does not
+	// dead-store-eliminate either form; this is defense against future ones.
+	if len(b) == 0 {
+		return
+	}
+	p := unsafe.Pointer(&b[0])
+	for i := range b {
+		*(*byte)(unsafe.Add(p, i)) = 0
+	}
+	runtime.KeepAlive(b)
 }

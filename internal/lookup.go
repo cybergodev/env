@@ -2,7 +2,10 @@
 
 package internal
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // LookupFunc is a function that retrieves a value by key.
 // Returns (value, true) if found, ("", false) otherwise.
@@ -75,12 +78,9 @@ func ResolveKey(key string, lookup LookupFunc) (string, bool) {
 func ResolveBaseKeys(key string) []string {
 	candidates := make([]string, 0, 4)
 	add := func(k string) {
-		for _, existing := range candidates {
-			if existing == k {
-				return
-			}
+		if !slices.Contains(candidates, k) {
+			candidates = append(candidates, k)
 		}
-		candidates = append(candidates, k)
 	}
 	add(key)
 	if upper := ToUpperASCII(key); upper != key {
@@ -133,30 +133,16 @@ func LookupInMap(data map[string]string, key string) (string, bool) {
 // This is useful for operations that need the key name (like GetSecure)
 // rather than the value itself.
 //
-// Resolution strategy:
-//  1. Exact match (including literal keys containing dots, e.g. "APNEWS.COM")
-//  2. Uppercase fallback
-//  3. Dot-notation resolution via ResolvePath
+// The candidate order comes from ResolveBaseKeys (exact match including
+// literal dotted keys, uppercase fallback, then ResolvePath dot-notation
+// candidates) so the sequence has a single implementation; ResolveKey
+// keeps its own inlined copy of the same order to stay allocation-free on
+// the dotless fast path of the scalar Get path.
 //
 // Note: Does NOT include the comma-separated indexed access fallback,
 // since that strategy produces virtual values, not real storage keys.
 func ResolveKeyName(key string, exists func(string) bool) (string, bool) {
-	if exists(key) {
-		return key, true
-	}
-	upper := ToUpperASCII(key)
-	if upper != key && exists(upper) {
-		return upper, true
-	}
-
-	// Fast path: simple keys (no dots) have no further resolution strategy
-	if strings.IndexByte(key, '.') == -1 {
-		return "", false
-	}
-
-	// Dot-notation: resolve path to candidate keys
-	candidates := ResolvePath(key)
-	for _, candidate := range candidates {
+	for _, candidate := range ResolveBaseKeys(key) {
 		if exists(candidate) {
 			return candidate, true
 		}

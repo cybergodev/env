@@ -195,16 +195,24 @@ type ParsingConfig struct {
 // ParseInto/UnmarshalInto/Marshal.
 type ComponentConfig struct {
 	// CustomValidator replaces the built-in key/value validator. Nil uses the default.
-	// Must be safe for concurrent use.
+	// Must be safe for concurrent use. Lifecycle: unlike CustomAuditor, the
+	// library never closes it (even when it implements io.Closer) —
+	// implementations must not hold resources that require release. The
+	// pooled uppercase-key set passed to ValidateRequired is copied before
+	// the call, so implementations may retain it.
 	CustomValidator Validator
 	// CustomExpander replaces the built-in variable expander. Nil uses the default.
 	// Must be safe for concurrent use. It fully replaces the built-in
 	// expander's policy too: ExpansionScope (SEC-03) and the expansion
 	// depth/length limits are not applied to it — the custom implementation
-	// owns that enforcement.
+	// owns that enforcement. Lifecycle: like CustomValidator, the library
+	// never closes it.
 	CustomExpander VariableExpander
 	// CustomAuditor replaces the built-in audit logger. Nil uses the default.
-	// Must be safe for concurrent use.
+	// Must be safe for concurrent use. Lifecycle: Loader.Close and
+	// YAMLDecoder.Close close it through the owned factory; the one-shot
+	// parse APIs (UnmarshalMapWithConfig, UnmarshalYAMLDocumentsWithConfig)
+	// never do.
 	CustomAuditor AuditLogger
 	// FileSystem overrides file system operations. Nil uses OSFileSystem. Useful for testing.
 	// Panic containment applies (see the ComponentConfig doc); LookupEnv has no

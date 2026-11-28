@@ -254,6 +254,20 @@ func TestStructInto(t *testing.T) {
 	type outerPtr struct {
 		Inner *innerValue `env:"INNER"`
 	}
+	type ptrWithSibling struct {
+		Other string      `env:"OTHER"`
+		Inner *innerValue `env:"INNER"`
+	}
+	type innerValueDefault struct {
+		Value string `env:"VALUE" envDefault:"fallback"`
+	}
+	type outerPtrDefault struct {
+		Inner *innerValueDefault `env:"INNER"`
+	}
+	type anyCfg struct {
+		Name  string `env:"NAME"`
+		Extra any    `env:"EXTRA"`
+	}
 	type skipCfg struct {
 		Value  string `env:"VALUE"`
 		SkipMe string `env:"-"`
@@ -365,6 +379,62 @@ func TestStructInto(t *testing.T) {
 				s := out.(*outerPtr)
 				if s.Inner == nil || s.Inner.Value != "pointer_value" {
 					t.Errorf("Inner.Value = %v, want %q", s.Inner, "pointer_value")
+				}
+			},
+		},
+		// PIN: a nil nested pointer stays nil when no key addresses the
+		// subtree — the encoding/json and yaml.v3 contract, and the mirror
+		// of marshalStruct omitting nil pointers. Previously the pointer was
+		// unconditionally allocated, so an empty input materialized a zero
+		// struct ("if cfg.DB != nil" misfired) and Struct→StructInto did
+		// not round-trip.
+		{
+			name:   "absent subtree leaves nil pointer",
+			data:   map[string]string{"OTHER": "sibling"},
+			newOut: func() any { return new(ptrWithSibling) },
+			check: func(t *testing.T, out any) {
+				s := out.(*ptrWithSibling)
+				if s.Other != "sibling" {
+					t.Errorf("Other = %q, want %q", s.Other, "sibling")
+				}
+				if s.Inner != nil {
+					t.Errorf("Inner = %v, want nil (no key addresses the subtree)", s.Inner)
+				}
+			},
+		},
+		{
+			name:   "empty data leaves nil pointer",
+			data:   map[string]string{},
+			newOut: func() any { return new(outerPtr) },
+			check: func(t *testing.T, out any) {
+				if s := out.(*outerPtr); s.Inner != nil {
+					t.Errorf("Inner = %v, want nil on empty input", s.Inner)
+				}
+			},
+		},
+		// PIN: defaults inside a nil-pointed subtree do not materialize the
+		// struct — "absent subtree stays nil" wins over defaulted leaves.
+		{
+			name:   "defaults do not materialize nil pointer",
+			data:   map[string]string{},
+			newOut: func() any { return new(outerPtrDefault) },
+			check: func(t *testing.T, out any) {
+				if s := out.(*outerPtrDefault); s.Inner != nil {
+					t.Errorf("Inner = %v, want nil (defaults must not materialize the subtree)", s.Inner)
+				}
+			},
+		},
+		// PIN: interface fields store the raw string — the unmarshal mirror
+		// of valueToString's interface unwrap; previously "unsupported
+		// type: interface" failed the whole struct fill.
+		{
+			name:   "any field stores string",
+			data:   map[string]string{"NAME": "n", "EXTRA": "dynamic"},
+			newOut: func() any { return new(anyCfg) },
+			check: func(t *testing.T, out any) {
+				s := out.(*anyCfg)
+				if s.Extra != "dynamic" {
+					t.Errorf("Extra = %#v, want %q", s.Extra, "dynamic")
 				}
 			},
 		},
@@ -660,6 +730,65 @@ func TestStructDurationSliceRoundTrip(t *testing.T) {
 	}
 }
 
+// TestStructAnyFieldRoundTrip pins the struct-mapping layer's handling of
+// interface-typed (`any`) fields end to end: MarshalStruct renders the
+// dynamic scalar and StructInto stores the string back, so a struct with an
+// any field round-trips instead of failing the whole operation with
+// "unsupported type: interface".
+func TestStructAnyFieldRoundTrip(t *testing.T) {
+	type cfg struct {
+		Name  string `env:"NAME"`
+		Extra any    `env:"EXTRA"`
+	}
+
+	m, err := Struct(cfg{Name: "x", Extra: "dynamic"}, "")
+	if err != nil {
+		t.Fatalf("Struct() error = %v, err", err)
+	}
+	if m["EXTRA"] != "dynamic" {
+		t.Fatalf("Struct() EXTRA = %q, want %q", m["EXTRA"], "dynamic")
+	}
+
+	var back cfg
+	if err := StructInto(m, reflect.ValueOf(&back).Elem(), ""); err != nil {
+		t.Fatalf("StructInto() error = %v, err", err)
+	}
+	if back.Name != "x" || back.Extra != "dynamic" {
+		t.Errorf("round trip = %q/%#v, want %q/%q", back.Name, back.Extra, "x", "dynamic")
+	}
+}
+
+// TestStructNilPointerRoundTripStable pins the round-trip stability of nil
+// nested pointers: marshal omits a nil pointer, and unmarshal leaves it nil
+// when the key space does not address it, so Struct→StructInto returns an
+// equal struct where it previously grew a zero-valued subtree.
+func TestStructNilPointerRoundTripStable(t *testing.T) {
+	type inner struct {
+		Host string `env:"HOST"`
+	}
+	type cfg struct {
+		Name string `env:"NAME"`
+		DB   *inner `env:"DB"`
+	}
+
+	orig := cfg{Name: "svc"}
+	m, err := Struct(orig, "")
+	if err != nil {
+		t.Fatalf("Struct() error = %v", err)
+	}
+	if _, ok := m["DB_HOST"]; ok {
+		t.Fatalf("Struct() emitted DB_HOST = %q, want nil pointer omitted", m["DB_HOST"])
+	}
+
+	var back cfg
+	if err := StructInto(m, reflect.ValueOf(&back).Elem(), ""); err != nil {
+		t.Fatalf("StructInto() error = %v", err)
+	}
+	if !reflect.DeepEqual(orig, back) {
+		t.Errorf("round trip = %+v, want %+v (nil pointer must stay nil)", back, orig)
+	}
+}
+
 func TestValueToString(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -696,6 +825,15 @@ func TestValueToString(t *testing.T) {
 		{"nil pointer", (*string)(nil), "", false},
 		{"non-nil pointer dereferences", intptr(42), "42", false},
 		{"invalid value (nil interface)", nil, "", false},
+		// PIN: interface-kind values unwrap to their dynamic value instead
+		// of failing the whole marshal with "unsupported type: interface"
+		// (an `any` field holding a plain scalar was previously fatal).
+		{"interface holding string", any("hello"), "hello", false},
+		{"interface holding int", any(42), "42", false},
+		{"interface holding bool", any(true), "true", false},
+		// Still unsupported after unwrapping — the dynamic value itself
+		// has no string rendering.
+		{"interface holding map", any(map[string]int{"a": 1}), "", true},
 		{"TextMarshaler (time.Time)", time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC), "2026-01-02T03:04:05Z", false},
 		{"json.Marshaler", json.RawMessage(`{"a":1}`), `{"a":1}`, false},
 		{"empty string slice", []string{}, "", false},

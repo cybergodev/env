@@ -12,9 +12,15 @@ import (
 
 // ValidatorConfig holds configuration for creating a new Validator.
 type ValidatorConfig struct {
-	KeyPattern     *regexp.Regexp
-	AllowedKeys    []string
-	ForbiddenKeys  []string
+	KeyPattern    *regexp.Regexp
+	AllowedKeys   []string
+	ForbiddenKeys []string
+	// ForbiddenSet is a prebuilt uppercase forbidden-key set used directly
+	// (no per-validator map build) when non-nil, taking precedence over
+	// ForbiddenKeys. It is shared read-only across validators: the Validator
+	// never writes to it, and the caller that supplies it must not either —
+	// concurrent Validators on different Loaders read it concurrently.
+	ForbiddenSet   map[string]bool
 	RequiredKeys   []string
 	MaxKeyLength   int
 	MaxValueLength int
@@ -88,7 +94,9 @@ func NewValidator(cfg ValidatorConfig) *Validator {
 		}
 	}
 
-	if len(cfg.ForbiddenKeys) > 0 {
+	if cfg.ForbiddenSet != nil {
+		v.forbiddenKeys = cfg.ForbiddenSet
+	} else if len(cfg.ForbiddenKeys) > 0 {
 		v.forbiddenKeys = make(map[string]bool, len(cfg.ForbiddenKeys))
 		for _, k := range cfg.ForbiddenKeys {
 			v.forbiddenKeys[ToUpperASCII(k)] = true

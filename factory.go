@@ -125,11 +125,20 @@ func (c *Config) buildComponentFactoryWithFS(fs FileSystem) *ComponentFactory {
 		lookup = nil
 	}
 
-	// Start with pre-computed default forbidden keys
-	forbiddenKeys := make([]string, 0, len(defaultForbiddenKeysSlice)+len(c.ForbiddenKeys))
-	forbiddenKeys = append(forbiddenKeys, defaultForbiddenKeysSlice...)
-	// Add custom forbidden keys
-	forbiddenKeys = append(forbiddenKeys, c.ForbiddenKeys...)
+	// Forbidden-key policy: with no customs, hand the validator the shared
+	// prebuilt set (zero allocations — copying the ~100-entry slice and
+	// rebuilding its map cost several KB on every construction, which the
+	// one-shot parse APIs pay per call). Customs build a combined list and a
+	// fresh set; the shared one is never written.
+	forbiddenKeys := c.ForbiddenKeys
+	forbiddenSet := defaultForbiddenSet
+	if len(c.ForbiddenKeys) > 0 {
+		combined := make([]string, 0, len(defaultForbiddenKeysSlice)+len(c.ForbiddenKeys))
+		combined = append(combined, defaultForbiddenKeysSlice...)
+		combined = append(combined, c.ForbiddenKeys...)
+		forbiddenKeys = combined
+		forbiddenSet = nil // NewValidator builds a private set from the combined slice
+	}
 
 	factory := &ComponentFactory{}
 
@@ -143,6 +152,7 @@ func (c *Config) buildComponentFactoryWithFS(fs FileSystem) *ComponentFactory {
 			KeyPattern:     c.KeyPattern,
 			AllowedKeys:    c.AllowedKeys,
 			ForbiddenKeys:  forbiddenKeys,
+			ForbiddenSet:   forbiddenSet,
 			RequiredKeys:   c.RequiredKeys,
 			MaxKeyLength:   c.MaxKeyLength,
 			MaxValueLength: c.MaxValueLength,

@@ -1159,9 +1159,11 @@ func (h *failingAuditHandler) Log(event AuditEvent) error {
 
 func (h *failingAuditHandler) Close() error { return nil }
 
-// newFailClosedLoader builds a loader over an in-memory file system with a
-// failing audit handler and the given AuditFailClosed setting.
-func newFailClosedLoader(t *testing.T, failClosed bool, handler *failingAuditHandler) *Loader {
+// newFailClosedLoader builds a loader over an in-memory file system with
+// auditing enabled and the given AuditFailClosed setting; mutate installs
+// the handler or CustomAuditor under test (nil for a failingAuditHandler,
+// the shape the helper was originally built around).
+func newFailClosedLoader(t *testing.T, failClosed bool, mutate func(*Config)) *Loader {
 	t.Helper()
 	fs := newTestFileSystem()
 	fs.files["audit.env"] = "AUDIT_KEY=1\n"
@@ -1170,7 +1172,11 @@ func newFailClosedLoader(t *testing.T, failClosed bool, handler *failingAuditHan
 	cfg.Filenames = nil // don't auto-load
 	cfg.AuditEnabled = true
 	cfg.AuditFailClosed = failClosed
-	cfg.AuditHandler = handler
+	if mutate != nil {
+		mutate(&cfg)
+	} else {
+		cfg.AuditHandler = &failingAuditHandler{}
+	}
 	loader, err := New(cfg)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
@@ -1185,7 +1191,7 @@ func newFailClosedLoader(t *testing.T, failClosed bool, handler *failingAuditHan
 func TestAuditFailClosed_LoadFiles(t *testing.T) {
 	t.Run("fail-closed surfaces the lost event", func(t *testing.T) {
 		handler := &failingAuditHandler{}
-		loader := newFailClosedLoader(t, true, handler)
+		loader := newFailClosedLoader(t, true, func(c *Config) { c.AuditHandler = handler })
 		defer func() { _ = loader.Close() }() // best-effort cleanup
 
 		err := loader.LoadFiles("audit.env")
@@ -1199,7 +1205,7 @@ func TestAuditFailClosed_LoadFiles(t *testing.T) {
 
 	t.Run("default is fail-open", func(t *testing.T) {
 		handler := &failingAuditHandler{}
-		loader := newFailClosedLoader(t, false, handler)
+		loader := newFailClosedLoader(t, false, func(c *Config) { c.AuditHandler = handler })
 		defer func() { _ = loader.Close() }() // best-effort cleanup
 
 		if err := loader.LoadFiles("audit.env"); err != nil {
@@ -1216,7 +1222,7 @@ func TestAuditFailClosed_LoadFiles(t *testing.T) {
 func TestAuditFailClosed_SetAndApply(t *testing.T) {
 	t.Run("Set", func(t *testing.T) {
 		handler := &failingAuditHandler{}
-		loader := newFailClosedLoader(t, true, handler)
+		loader := newFailClosedLoader(t, true, func(c *Config) { c.AuditHandler = handler })
 		defer func() { _ = loader.Close() }() // best-effort cleanup
 
 		if err := loader.Set("SOME_KEY", "value"); !errors.Is(err, ErrAuditFailed) {
@@ -1226,7 +1232,7 @@ func TestAuditFailClosed_SetAndApply(t *testing.T) {
 
 	t.Run("Apply", func(t *testing.T) {
 		handler := &failingAuditHandler{}
-		loader := newFailClosedLoader(t, true, handler)
+		loader := newFailClosedLoader(t, true, func(c *Config) { c.AuditHandler = handler })
 		defer func() { _ = loader.Close() }() // best-effort cleanup
 
 		// Store a variable through the internal setter (whose audit event
@@ -1267,21 +1273,10 @@ func TestCloseableChannelHandler_DroppedEvents(t *testing.T) {
 // TestAuditFailClosed_ChannelFull verifies the end-to-end path for the
 // channel-drop case: a tiny buffer with no consumer, fail-closed on.
 func TestAuditFailClosed_ChannelFull(t *testing.T) {
-	fs := newTestFileSystem()
-	fs.files["audit.env"] = "AUDIT_KEY=1\n"
 	// A one-slot buffered channel nobody drains: the load emits several
 	// events, so at least one must be dropped.
 	handler := NewCloseableChannelHandler(1)
-	cfg := DefaultConfig()
-	cfg.FileSystem = fs
-	cfg.Filenames = nil
-	cfg.AuditEnabled = true
-	cfg.AuditFailClosed = true
-	cfg.AuditHandler = handler
-	loader, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
+	loader := newFailClosedLoader(t, true, func(c *Config) { c.AuditHandler = handler })
 	defer func() { _ = loader.Close() }() // best-effort cleanup
 
 	// The load emits several events into a one-slot buffer nobody drains;
@@ -1304,18 +1299,9 @@ func TestAuditFailClosed_ChannelFull(t *testing.T) {
 // signaling, so operations succeed silently — the documented contract
 // (config.go: only a TakeFailure-implementing CustomAuditor is consulted).
 func TestAuditFailClosed_CustomAuditorWithoutTakeFailure(t *testing.T) {
-	fs := newTestFileSystem()
-	fs.files["audit.env"] = "AUDIT_KEY=1\n"
-	cfg := DefaultConfig()
-	cfg.FileSystem = fs
-	cfg.Filenames = nil
-	cfg.AuditEnabled = true
-	cfg.AuditFailClosed = true
-	cfg.CustomAuditor = &mockAuditLogger{} // LogError only — no TakeFailure
-	loader, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
+	loader := newFailClosedLoader(t, true, func(c *Config) {
+		c.CustomAuditor = &mockAuditLogger{} // LogError only — no TakeFailure
+	})
 	defer func() { _ = loader.Close() }() // best-effort cleanup
 
 	if err := loader.Set("SOME_KEY", "value"); err != nil {
@@ -1331,18 +1317,9 @@ func TestAuditFailClosed_CustomAuditorWithoutTakeFailure(t *testing.T) {
 // successful operation reports success — the check must not fabricate a
 // failure when nothing was latched.
 func TestAuditFailClosed_HealthyPathNoFailure(t *testing.T) {
-	fs := newTestFileSystem()
-	fs.files["audit.env"] = "AUDIT_KEY=1\n"
-	cfg := DefaultConfig()
-	cfg.FileSystem = fs
-	cfg.Filenames = nil
-	cfg.AuditEnabled = true
-	cfg.AuditFailClosed = true
-	cfg.AuditHandler = NewCloseableChannelHandler(64) // healthy, room to spare
-	loader, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
+	loader := newFailClosedLoader(t, true, func(c *Config) {
+		c.AuditHandler = NewCloseableChannelHandler(64) // healthy, room to spare
+	})
 	defer func() { _ = loader.Close() }() // best-effort cleanup
 
 	if err := loader.LoadFiles("audit.env"); err != nil {
@@ -1350,5 +1327,62 @@ func TestAuditFailClosed_HealthyPathNoFailure(t *testing.T) {
 	}
 	if err := loader.Set("SOME_KEY", "value"); err != nil {
 		t.Fatalf("Set() error = %v, want nil (healthy pipeline, no latched failure)", err)
+	}
+}
+
+// ============================================================================
+// Panicking / nil stream readers and writers (YAMLDecoder / YAMLEncoder)
+// ============================================================================
+
+// panickingReader's Read always panics: pins the SEC-003 containment on the
+// decoder's construction-time consume of a user-supplied io.Reader.
+type panickingReader struct{}
+
+func (panickingReader) Read([]byte) (int, error) { panic("reader boom") }
+
+// panickingWriter's Write always panics: pins the SEC-003 containment on the
+// encoder's user-supplied io.Writer.
+type panickingWriter struct{}
+
+func (panickingWriter) Write([]byte) (int, error) { panic("writer boom") }
+
+// TestSEC003_YAMLDecoderNilReader pins NewYAMLDecoder's fail-closed reader
+// checks: an untyped nil reader is rejected with a *ValidationError up front,
+// and a typed-nil reader (not == nil, whose methods nil-deref) is caught by
+// the read-path containment instead of crashing the process.
+func TestSEC003_YAMLDecoderNilReader(t *testing.T) {
+	_, err := NewYAMLDecoder(nil)
+	if err == nil {
+		t.Fatal("NewYAMLDecoder(nil) = nil error, want ValidationError")
+	}
+	var ve *ValidationError
+	if !errors.As(err, &ve) {
+		t.Fatalf("NewYAMLDecoder(nil) error type = %T, want *ValidationError", err)
+	}
+
+	if _, err := NewYAMLDecoder((*bytes.Reader)(nil)); err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("NewYAMLDecoder(typed-nil) err = %v, want contained panic error", err)
+	}
+}
+
+// TestSEC003_YAMLDecoderPanickingReader pins the decoder's construction-read
+// containment: a user reader whose Read panics surfaces as a creation error.
+func TestSEC003_YAMLDecoderPanickingReader(t *testing.T) {
+	if _, err := NewYAMLDecoder(panickingReader{}); err == nil || !strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("NewYAMLDecoder(panickingReader{}) err = %v, want contained panic error", err)
+	}
+}
+
+// TestSEC003_YAMLEncoderPanickingWriter pins the encoder's write containment:
+// a user writer whose Write panics — including a typed-nil writer, which the
+// w == nil guard in Encode cannot catch — surfaces as an error from Encode.
+func TestSEC003_YAMLEncoderPanickingWriter(t *testing.T) {
+	if err := NewYAMLEncoder(panickingWriter{}).Encode(map[string]string{"A": "1"}); err == nil ||
+		!strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("Encode(panickingWriter) err = %v, want contained panic error", err)
+	}
+	if err := NewYAMLEncoder((*bytes.Buffer)(nil)).Encode(map[string]string{"A": "1"}); err == nil ||
+		!strings.Contains(err.Error(), "panicked") {
+		t.Fatalf("Encode(typed-nil writer) err = %v, want contained panic error", err)
 	}
 }

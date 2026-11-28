@@ -1,7 +1,7 @@
 # Env - Environment Variable Management for Go
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/cybergodev/env.svg)](https://pkg.go.dev/github.com/cybergodev/env)
-[![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/security-policy-blue.svg)](docs/SECURITY.md)
 [![Thread Safe](https://img.shields.io/badge/thread%20safe-%E2%9C%93-brightgreen.svg)](docs/CONCURRENCY_SAFETY.md)
@@ -36,7 +36,7 @@
 go get github.com/cybergodev/env
 ```
 
-**Requirements:** Go 1.25+
+**Requirements:** Go 1.26+
 
 ---
 
@@ -357,6 +357,10 @@ DEBUG=true
 MESSAGE="Hello World"
 SINGLE='Single quotes work too'
 
+# A doubled quote inside single quotes folds into one literal quote
+# (POSIX shell semantics, matching this library's YAML lexer)
+APOSTROPHE='it''s'                # it's
+
 # Variable expansion
 HOST=localhost
 URL=${HOST}:${PORT:-443}
@@ -378,6 +382,12 @@ env.GetInt("database.port")       // 5432
 env.GetSlice[int]("ports")        // [8080, 8081]
 // Also works: DATABASE_HOST, DATABASE_PORT
 ```
+
+> **Empty object keys are rejected.** An empty key (`{"": "v"}`) has no storable
+> flat name — at the document root the entry would silently vanish and a map
+> under it would merge its children into the root namespace — so both JSON and
+> inline flow collections reject empty keys at any depth with a parse error,
+> matching the YAML block parser.
 
 ### YAML (Auto-flattened)
 
@@ -417,7 +427,14 @@ ports: [8080, 8081]
 >
 > - **Sequences** work in both legal layouts — `list:` followed by `- a` at
 >   the key's own indent, and a dash at a nested key's deeper column —
->   flattening to `LIST_0`, `NESTED_LIST_0`, ….
+>   flattening to `LIST_0`, `NESTED_LIST_0`, …. A block-sequence dash may NOT
+>   start on the same line as its key (`key: - item`): real YAML rejects that
+>   layout, and so does this parser — put the dash on the next line.
+> - **Tabs may not indent.** YAML allows tab characters only as separation
+>   between tokens on a line (after `key:`, after a dash), never as
+>   indentation; a tab-indented content line is rejected instead of being
+>   nested by a width approximation that disagrees with every real YAML
+>   parser. Tabs inside block-scalar content are preserved verbatim.
 > - **`...` (document end)** is accepted. A **second `---` in one file is
 >   rejected** (one document per file); multi-document streams are parsed by
 >   `UnmarshalYAMLDocuments`, which returns one flattened map per document.
@@ -584,11 +601,19 @@ defer secret.Release()
 | `Length()` | Get value length without exposing it |
 | `Masked()` | Get masked representation for logging |
 | `Close()` | Zero memory, don't return to pool |
-| `Release()` | Zero memory and return to pool |
+| `Release()` | Zero memory and return to pool (see the pointer-lifetime caveat below) |
 | `IsClosed()` | Check if closed |
 | `IsMemoryLocked()` | Check if memory is protected from swap |
 | `MemoryLockError()` | Get error from memory locking attempt |
 | `MarshalJSON()` / `MarshalText()` | Redacted output — reflection-based serializers (`json.Marshal`, text encoders) never see the plaintext |
+
+> **`Release()` pointer-lifetime caveat.** `Release()` returns the zeroed object
+> to an internal pool for reuse. A pointer retained past its `Release` can be
+> handed out by a later `NewSecureValue`/`GetSecure` and re-initialized with a
+> *different* secret — reads through the stale pointer then return that other
+> value. Prefer `Close()` (zeroes without pooling) whenever a pointer's
+> lifetime cannot be guaranteed, and never share a SecureValue pointer beyond
+> the scope that owns its release. See [docs/SECURITY.md](docs/SECURITY.md).
 
 ---
 
@@ -696,10 +721,11 @@ api_key, apikey, access_key, secret_key, private_key,
 private, auth, session, cookie,
 encryption_key, signing_key, connection_string,
 database_url, db_password, ssn, credit_card,
-mnemonic, seed, recovery, wallet, service_account
+mnemonic, seed, recovery, wallet, service_account,
+authorization
 ```
 
-> **Note:** This is a representative subset. The full list contains 50 patterns.
+> **Note:** This is a representative subset. The full list contains 51 patterns.
 > Matching is case-insensitive; most patterns match as substrings (a key like
 > `MY_API_KEY` matches because it contains `API_KEY`), while four short tokens
 > (`AUTH`, `PAN`, `PWD`, `USERNAME`) match only at identifier boundaries, so
@@ -994,7 +1020,8 @@ if sv.IsMemoryLocked() {
 
 **Requirements:**
 - **Unix**: Requires `CAP_IPC_LOCK` capability or root privileges
-- **Windows**: Requires `SE_LOCK_MEMORY_NAME` privilege
+- **Windows**: No special privilege; `VirtualLock` is bounded by the process's
+  minimum working-set size
 
 ---
 

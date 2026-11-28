@@ -53,11 +53,26 @@ type YAMLDecoder struct {
 // ErrInvalidConfig — always start from DefaultConfig(). Close the decoder
 // when done to release its buffers and config-built components.
 //
+// A nil reader is rejected with a *ValidationError; a reader whose Read
+// panics (including the nil-pointer dereference of a typed-nil reader)
+// surfaces as an error instead of crashing the process (SEC-003).
+//
+// AuditFailClosed is a Loader-operation guarantee (LoadFiles/Apply/Set/
+// Delete surface latched audit failures); the decoder arms the latch but
+// never consults it — audit-handler failures during Decode are dropped,
+// matching the one-shot parse APIs.
+//
 // Unlike UnmarshalYAMLDocuments, the decoder always uses the built-in YAML
 // pipeline: a parser installed via ForceRegisterParser is not consulted
 // (the registry resolves per-Loader Parse calls; the decoder owns its lazy
 // multi-document path).
 func NewYAMLDecoder(r io.Reader, cfg ...Config) (*YAMLDecoder, error) {
+	if r == nil {
+		return nil, &ValidationError{
+			Field:   "reader",
+			Message: "reader cannot be nil",
+		}
+	}
 	c := DefaultConfig()
 	if len(cfg) > 1 {
 		return nil, fmt.Errorf("%w: at most one Config", ErrInvalidConfig)
@@ -75,6 +90,9 @@ func NewYAMLDecoder(r io.Reader, cfg ...Config) (*YAMLDecoder, error) {
 	factory := c.buildComponentFactoryWithFS(c.FileSystem)
 	spc := newStructuredParserConfig(c, factory)
 
+	// Reader panics are contained inside readStructuredInput/readAllInto
+	// (SEC-003): the partially-read pooled buffer is cleared and pooled on
+	// the error path, not lost un-wiped.
 	data, release, err := spc.readStructuredInput(r, "")
 	if err != nil {
 		_ = factory.Close() // best-effort cleanup of the audit handler
@@ -216,7 +234,19 @@ func (e *YAMLEncoder) Encode(v any) error {
 	if err != nil {
 		return err
 	}
+	return e.writeDocument(doc)
+}
 
+// writeDocument emits one document's separator and bytes with panic
+// containment (SEC-003): the encoder's writer is user-supplied code, and a
+// panicking Write — including the nil-pointer dereference of a typed-nil
+// writer — surfaces as an error from Encode instead of crashing the process.
+func (e *YAMLEncoder) writeDocument(doc string) (err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			err = panicError("YAML encoder writer", rec)
+		}
+	}()
 	// Documents are '---'-separated; the leading document needs no separator
 	// (the reader accepts an optional leading one either way).
 	if e.wrote {

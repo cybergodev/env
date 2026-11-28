@@ -218,14 +218,11 @@ func Set(key, value string) error {
 //	ports := env.GetSlice[int]("PORTS")
 //	hosts := env.GetSlice[string]("HOSTS", []string{"localhost"})
 func GetSlice[T sliceElement](key string, defaultValue ...[]T) []T {
-	loader, err := getDefaultLoader()
-	if err != nil {
-		if len(defaultValue) > 0 {
-			return defaultValue[0]
-		}
-		return nil
-	}
-	return GetSliceFrom[T](loader, key, defaultValue...)
+	// withLoader centralizes the uninitialized-default policy shared by the
+	// other package-level getters.
+	return withLoader(func(l *Loader) []T {
+		return GetSliceFrom[T](l, key, defaultValue...)
+	}, firstOrZero(defaultValue...))
 }
 
 // Keys returns all keys from the default loader.

@@ -170,5 +170,13 @@ func (r *SecureReader) Read(p []byte) (n int, err error) {
 		return n, err
 	}
 
+	// Sticky error state: every other terminal path above latches r.err, but
+	// a non-EOF failure from the wrapped reader fell through unlatched, so a
+	// subsequent Read re-invoked reader.Read instead of replaying the error —
+	// wrong for injected/custom readers whose failure is not repeatable. EOF
+	// is exempt: the io.Reader contract allows data after EOF.
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
 	return n, err
 }

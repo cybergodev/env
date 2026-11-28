@@ -215,25 +215,19 @@ func TestYAMLLexer_TokenSequences(t *testing.T) {
 			},
 		},
 		{
-			// Tabs count as 2 spaces of column width each: two tabs put the
-			// line one NESTING level deeper (column 4 > 0). The level is
-			// the stack position, not the column width — the old width/2
-			// arithmetic reported "2" for a single level of nesting.
-			name:  "tabs count as two spaces",
-			input: "root:\n\t\tnested: value",
+			// Tab(s) as SEPARATION after the key colon are legal YAML
+			// whitespace; only line-leading tabs (indentation) reject.
+			name:  "tab as separation after colon",
+			input: "key:\tvalue",
 			want: []struct {
 				typ    TokenType
 				val    string
 				indent int
 				line   int
 			}{
-				{TokenKey, "root", 0, 1},
-				{TokenNewline, "", 0, 1},
-				{TokenIndent, "", 1, 2},
-				{TokenKey, "nested", 1, 2},
-				{TokenValue, "value", 1, 2},
-				{TokenDedent, "", 0, 2},
-				{TokenEOF, "", 0, 2},
+				{TokenKey, "key", 0, 1},
+				{TokenValue, "value", 0, 1},
+				{TokenEOF, "", 0, 1},
 			},
 		},
 		{
@@ -414,6 +408,56 @@ func TestYAMLLexer_IndentDepthCap(t *testing.T) {
 			t.Errorf("error = %v, want it to mention the indent depth cap", err)
 		}
 	})
+}
+
+// TestYAMLLexer_TabIndentationRejected pins that tabs used as indentation
+// error (YAML allows tabs only as separation between tokens): on
+// continuation lines, on the first line of input, and in front of a comment.
+// Whitespace-only lines tolerate tabs, separation tabs after a token stay
+// legal, and tabs inside block-scalar content are preserved verbatim.
+func TestYAMLLexer_TabIndentationRejected(t *testing.T) {
+	for name, doc := range map[string]string{
+		"continuation line":   "root:\n\t\tnested: value",
+		"first line":          "\tkey: value",
+		"mixed space+tab":     "root:\n  \tnested: value",
+		"in front of comment": "a: 1\n\t# note\nb: 2",
+	} {
+		lexer := newYAMLLexer([]byte(doc))
+		if _, err := lexer.tokenizeInto(nil); err == nil {
+			t.Errorf("%s: tokenizeInto(%q) = nil error, want tab-indentation rejection", name, doc)
+		} else if !strings.Contains(err.Error(), "tab character in indentation") {
+			t.Errorf("%s: error = %v, want the tab-indentation message", name, err)
+		}
+	}
+
+	// Tolerated shapes must keep tokenizing: tab-only blank lines between
+	// entries, separation tabs after the key colon and after a dash, and a
+	// trailing whitespace-only line at EOF.
+	for name, doc := range map[string]string{
+		"tab-only blank line":        "a: 1\n\t\nb: 2\n",
+		"separation tab after colon": "key:\tvalue\n",
+		"separation tab after dash":  "list:\n  -\titem\n",
+		"trailing tabs at EOF":       "a: 1\n\t",
+	} {
+		lexer := newYAMLLexer([]byte(doc))
+		if _, err := lexer.tokenizeInto(nil); err != nil {
+			t.Errorf("%s: tokenizeInto(%q) error = %v, want success", name, doc, err)
+		}
+	}
+}
+
+// TestYAMLLexer_TabInBlockScalarContentPreserved pins that tabs inside a
+// block scalar's body (beyond its detected indentation) are content, not
+// indentation: the structural tab rejection must not reach them.
+func TestYAMLLexer_TabInBlockScalarContentPreserved(t *testing.T) {
+	value, err := ParseYAML([]byte("a: |\n  x\ty\n  \tz\n"), 10)
+	if err != nil {
+		t.Fatalf("ParseYAML() error = %v", err)
+	}
+	sv := value.Map["a"]
+	if sv == nil || sv.Scalar != "x\ty\n\tz\n" {
+		t.Errorf("a = %v, want preserved tab content", sv)
+	}
 }
 
 // TestYAMLLexer_ColonSpaceInsideValue pins the flow-depth rule: a ':' (or

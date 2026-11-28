@@ -1,4 +1,4 @@
-// Package env provides a high-security environment variable library for Go 1.25+.
+// Package env provides a high-security environment variable library for Go 1.26+.
 // It is designed for applications where security, concurrent access, and production-grade
 // features are critical.
 //
@@ -152,10 +152,10 @@
 //
 // Public APIs do not panic on invalid input, on a nil or zero-value Loader,
 // or when user-supplied code invoked by the library panics: custom
-// components (ComponentConfig), parsers from RegisterParser, and
-// struct-field (un)marshaler callbacks are wrapped so a panic surfaces as an
-// error from the call that triggered it (see ComponentConfig's panic
-// contract).
+// components (ComponentConfig), parsers from RegisterParser, struct-field
+// (un)marshaler callbacks, and the reader/writer handed to the streaming
+// YAML decoder/encoder are wrapped so a panic surfaces as an error from the
+// call that triggered it (see ComponentConfig's panic contract).
 //
 // # Error Types
 //
@@ -197,11 +197,10 @@ import (
 // closed — ErrClosed from state-changing methods, zero values from getters —
 // rather than panicking.
 type Loader struct {
-	config      Config
-	factory     *ComponentFactory
-	ownsFactory bool
-	parsers     map[FileFormat]EnvParser
-	fs          FileSystem
+	config  Config
+	factory *ComponentFactory
+	parsers map[FileFormat]EnvParser
+	fs      FileSystem
 
 	mu   sync.RWMutex
 	vars *secureMap
@@ -359,12 +358,11 @@ func New(cfg ...Config) (*Loader, error) {
 	}
 
 	loader := &Loader{
-		config:      c,
-		factory:     factory,
-		ownsFactory: true,
-		parsers:     parsers,
-		fs:          fs,
-		vars:        newSecureMap(),
+		config:  c,
+		factory: factory,
+		parsers: parsers,
+		fs:      fs,
+		vars:    newSecureMap(),
 	}
 	// Resolve the optional validator capabilities once; a nil value means
 	// the capability is absent and validateSetKV falls back to the base
@@ -581,11 +579,7 @@ func (l *Loader) loadFileLocked(filename string) error {
 	if l.config.Prefix == "" {
 		if l.config.AuditEnabled {
 			for key := range vars {
-				if !l.config.OverwriteExisting && l.vars.Has(key) {
-					_ = l.factory.Auditor().Log(internal.ActionSet, key, "skipped (no overwrite)", false)
-				} else {
-					_ = l.factory.Auditor().Log(internal.ActionSet, key, "loaded", true)
-				}
+				l.auditLoadDecision(key, !l.config.OverwriteExisting && l.vars.Has(key))
 			}
 		}
 		if l.config.OverwriteExisting {
@@ -613,14 +607,14 @@ func (l *Loader) loadFileLocked(filename string) error {
 		// Check overwrite policy using Has (no string allocation)
 		if !l.config.OverwriteExisting && l.vars.Has(key) {
 			if l.config.AuditEnabled {
-				_ = l.factory.Auditor().Log(internal.ActionSet, key, "skipped (no overwrite)", false)
+				l.auditLoadDecision(key, true)
 			}
 			continue
 		}
 
 		toSet[key] = value
 		if l.config.AuditEnabled {
-			_ = l.factory.Auditor().Log(internal.ActionSet, key, "loaded", true)
+			l.auditLoadDecision(key, false)
 		}
 	}
 
@@ -631,6 +625,18 @@ func (l *Loader) loadFileLocked(filename string) error {
 		_ = l.factory.Auditor().LogWithDuration(internal.ActionFileAccess, "", "file loaded: "+filename, true, time.Since(start))
 	}
 	return nil
+}
+
+// auditLoadDecision logs one key's load outcome under ActionSet. This is
+// the single copy of the overwrite-skip policy's audit vocabulary, shared
+// by both loadFileLocked paths (the Prefix=="" fast path and the filtered
+// slow path) so the two cannot drift apart.
+func (l *Loader) auditLoadDecision(key string, skipped bool) {
+	if skipped {
+		_ = l.factory.Auditor().Log(internal.ActionSet, key, "skipped (no overwrite)", false)
+		return
+	}
+	_ = l.factory.Auditor().Log(internal.ActionSet, key, "loaded", true)
 }
 
 // Apply applies all loaded variables to the process environment.
@@ -960,9 +966,10 @@ func (l *Loader) Close() error {
 	// skipping this leaked their resources for the loader's whole lifetime.
 	closeParsers(l.parsers)
 
-	// Only close the factory if we own it.
-	// This prevents double-closing when the factory is shared.
-	if l.ownsFactory && l.factory != nil {
+	// Every Loader owns its factory outright (New is the only construction
+	// path and always builds one), so closing it here cannot double-close a
+	// shared factory; Close itself is idempotent via its CAS.
+	if l.factory != nil {
 		if err := l.factory.Close(); err != nil {
 			return err
 		}

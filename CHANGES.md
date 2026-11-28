@@ -4,6 +4,55 @@ All notable changes to the cybergodev/env library will be documented in this fil
 
 ---
 
+## v1.3.2 - YAML Streaming & Multi-Document API, Struct-Tag Chain, Correctness Hardening (2026-11-28)
+
+### Breaking
+- Empty object keys (`{"": ...}`) in JSON documents and YAML flow collections are rejected at any depth — previously the entry silently vanished or its children merged into the root namespace
+- YAML rejects tabs used as indentation (previously counted as 2 spaces, nesting unlike any real YAML parser); separation and block-scalar-content tabs are unaffected
+- A block-sequence dash on the same line as its key (`key: - item`) is rejected — real YAML disallows the layout; previously it silently loaded as an array
+- YAML anchors (`&a`), aliases (`*a`) and tags (`!!str`) at scalar start are rejected with a feature-naming error — previously the markers were stored verbatim, corrupting values
+- Invalid nesting (an inline scalar value followed by a more-indented line) is rejected instead of silently hoisting the block and dropping every sibling after it
+- `Marshal` (YAML) now emits a nested document with literal blocks (`|`/`|-`/`|+`) instead of a flat key list; quote or re-parse accordingly
+- Block-scalar clip/keep chomping no longer appends a trailing newline when the final content line reaches EOF without one (matches yaml.v3/libyaml)
+
+### Added
+- `NewYAMLDecoder`/`NewYAMLEncoder` — streaming multi-document YAML: lazy `Decode`/`DecodeInto` with io.EOF termination, `'---'`-separated `Encode`, panic-contained user reader/writer
+- `UnmarshalYAMLDocuments`/`UnmarshalYAMLDocumentsWithConfig` — parse a `'---'`-separated stream into one flattened map per document (empty documents skipped, prefix/validation per document)
+- `TypeError` + `IsTypeError` — aggregates every per-field conversion failure of one struct-mapping pass; fields still populate, individual errors reachable via `errors.As`
+- Struct-tag resolution chain `env` → `yaml` → `json` → uppercased field name, with `,inline`, `,omitempty` and `-` skip support
+- YAML double-quoted `\uXXXX`/`\UXXXXXXXX` escape decoding incl. surrogate pairs (malformed escapes and `\x` stay verbatim; `\u0000` rejected); trailing `...` document-end marker accepted
+- `ExpansionCycleKind` — expansion cycle errors report as cycles, not "depth limit exceeded"
+- Example 14 (`14_yaml_streaming`) covering the multi-document and streaming APIs
+
+### Fixed
+- Multi-document parsing was quadratic (30k tiny docs ≈ 25 s → ~25 ms); document markers in the value slot (`a: ...`, `a: ---`) no longer misread as boundaries
+- CR-only and CRLF block scalars: lines end at the first CR/LF, CRLF counts as one terminator, blank CRLF lines no longer truncate the block; block-scalar line numbers no longer inflate
+- One-shot parse APIs no longer close a shared `AuditHandler`/`CustomAuditor` as a side effect (previously the first call killed it and later calls lost their audit events)
+- `StructInto` no longer materializes nil nested-struct pointers (absent subtrees stay absent); `any` fields holding scalars marshal instead of failing
+- Masking gaps: `AUTHORIZATION`, hyphenated keys (`api-key`, `public-key`), and whitespace-separated `key : value` forms are now masked in logs and `MaskValue`
+- YAML/JSON writers quote indicator-start values (`&`, `*`, `|`, `!`, …) and keep `Inf`/`NaN`/integers beyond ±2^53 as strings, so `Marshal` output reloads byte-identically
+- `.env`: single-quoted `''` folds to one literal quote (POSIX semantics, matching the YAML lexer); `KEY= # comment` stores empty (bash semantics); oversize errors name the file
+- Zero-indent (`list:\n- a`) and same-indent sequence layouts load (previously "sequence item not allowed"); comment lines around dashes/keys no longer empty their items or hoist keys
+- `Auditor.Close` is idempotent (no spurious "file already closed"); a panicking user reader no longer leaks an un-wiped pooled buffer per panic
+- `SecureReader` latches non-EOF read failures (sticky terminal errors); decoder releases the raw stream buffer right after tokenization
+- `${C:-$C}` expands to empty like its braced twin; a key named e.g. `RECYCLE` no longer misclassifies depth errors as cycles
+- `GetSlice` treats whitespace-only values as "no data" (same as empty); `env:",omitempty"` no longer mints a literal `,OMITFIELD` key
+- Secret buffers: wipe-before-unlock in `reset`/`clearDataLocked`, lexer buffers scrubbed to full capacity before pooling
+
+### Changed
+- `Release()` pointer-lifetime hazard documented (a stale pointer can be re-issued with another secret; prefer `Close()`), in godoc, README and docs/SECURITY.md
+- Windows `VirtualLock` needs no `SE_LOCK_MEMORY_NAME` privilege (bounded by the minimum working set) — README/docs corrected
+- `RegisterParser` documented as irrevocable; `YAMLDecoder` always uses the built-in YAML pipeline; one-shot APIs never close a user auditor
+- `ClearInternCache` also clears the YAML key-intern cache (keys now interned like `.env` keys)
+- Test suite: duplicated tests removed, suites merged table-driven, pool-poison and boundary tests made deterministic; root-package coverage 92.2% → 98.2%
+
+### Performance
+- Shared prebuilt forbidden-key set: bare `New`+`Close` cycle −32.8% time / −40.0% B/op; one-shot parse −25.8% B/op
+- YAML key interning and canonical-integer reuse: −32.2% allocs/op on flat and numeric fixtures
+- Quadratic multi-document prescan eliminated (see Fixed)
+
+---
+
 ## v1.3.1 - Panic Containment & YAML Correctness (2026-10-25)
 
 ### Added

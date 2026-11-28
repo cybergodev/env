@@ -20,6 +20,7 @@
 // optionals; when the wrapped component lacks one, the method reproduces
 // exactly what the failed probe produced before (documented per method), so
 // wrapping is behavior-identical for components that do not panic.
+
 package env
 
 import (
@@ -104,14 +105,31 @@ func (w *recoveringValidator) ValidateValue(value string) (err error) {
 	return w.Validator.ValidateValue(value)
 }
 
-// ValidateRequired checks required keys with panic containment.
+// ValidateRequired checks required keys with panic containment. The keys
+// set arriving here is the library's pooled uppercase-key index, returned
+// to the pool (cleared, then reused by an unrelated parse) the moment the
+// caller returns; user code is handed a PRIVATE COPY so an implementation
+// that retains the set — stores it, or reads it from a goroutine it
+// spawned — cannot observe the recycling or hit a concurrent-map panic.
+// The built-in validator does not retain and keeps the zero-copy pooled
+// path.
 func (w *recoveringValidator) ValidateRequired(keys map[string]bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = panicError("custom validator ValidateRequired", r)
 		}
 	}()
-	return w.Validator.ValidateRequired(keys)
+	return w.Validator.ValidateRequired(cloneBoolKeySet(keys))
+}
+
+// cloneBoolKeySet copies a pooled set so user code can never alias pool
+// state.
+func cloneBoolKeySet(keys map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(keys))
+	for k, ok := range keys {
+		out[k] = ok
+	}
+	return out
 }
 
 // ValidateSetKey validates a programmatically-set key with panic containment.

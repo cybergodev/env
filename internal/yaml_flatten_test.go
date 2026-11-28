@@ -693,6 +693,29 @@ func TestFlattenYAML_InlineJSON(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			// Empty keys inside inline JSON / flow collections are rejected
+			// loudly (same rule as block mappings, whose empty keys the parser
+			// rejects with a position): an empty key has no storable flat name.
+			name:    "empty key inside inline JSON object errors",
+			scalar:  `{"": "v"}`,
+			cfg:     defaultFlattenCfg(),
+			wantErr: true,
+		},
+		{
+			name:    "nested empty key inside inline JSON object errors",
+			scalar:  `{"a": {"": 1}}`,
+			cfg:     defaultFlattenCfg(),
+			wantErr: true,
+		},
+		{
+			// Single quotes force the flow-converter route (not strict JSON);
+			// the rendered empty key still rejects through the shared walker.
+			name:    "empty single-quoted key inside YAML flow map errors",
+			scalar:  `{'': 1}`,
+			cfg:     defaultFlattenCfg(),
+			wantErr: true,
+		},
+		{
 			// Boundary: startDepth+nesting == MaxDepth passes the fail-fast
 			// pre-check but still trips flattenDecoded's own depth check
 			// (depth >= MaxDepth) one level deeper — and that error now
@@ -730,6 +753,27 @@ func TestFlattenYAML_InlineJSON(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestFlattenYAML_InlineJSONEmptyKeyMessage pins the YAMLError typing and the
+// under-parent location wording of the inline empty-key rejection, mirroring
+// TestFlattenJSON_EmptyKeyMessage on the JSON side.
+func TestFlattenYAML_InlineJSONEmptyKeyMessage(t *testing.T) {
+	value := &Value{
+		Type: ValueTypeMap,
+		Map:  map[string]*Value{"key": NewScalarValue(`{"": 1}`, 1, 1)},
+	}
+	_, err := FlattenYAML(value, defaultFlattenCfg())
+	if err == nil {
+		t.Fatal(`FlattenYAML(key: {"": 1}) error = nil, want empty-key rejection`)
+	}
+	var yamlErr *YAMLError
+	if !errors.As(err, &yamlErr) {
+		t.Fatalf("error type = %T, want *YAMLError", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, `empty mapping key under "KEY"`) {
+		t.Errorf("error = %q, want the under-parent location", msg)
 	}
 }
 
@@ -1077,7 +1121,7 @@ func TestFlattenDecodedYAML_UnsupportedType(t *testing.T) {
 		numberAsString: cfg.NumberAsString,
 		delim:          cfg.KeyDelimiter,
 		indexFmt:       cfg.ArrayIndexFormat,
-	}, map[string]string{}, 0, setFlatYAMLValue, yamlDepthError, yamlUnsupportedError)
+	}, map[string]string{}, 0, setFlatYAMLValue, yamlDepthError, yamlUnsupportedError, yamlEmptyKeyError)
 	if err == nil {
 		t.Fatal("flattenDecoded(42) error = nil, want error")
 	}

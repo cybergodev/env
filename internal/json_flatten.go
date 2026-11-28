@@ -187,7 +187,18 @@ func flattenValue(value interface{}, prefix string, cfg JSONFlattenConfig, resul
 		numberAsString: cfg.NumberAsString,
 		delim:          cfg.KeyDelimiter,
 		indexFmt:       cfg.ArrayIndexFormat,
-	}, result, depth, setFlatJSONValue, jsonDepthError, jsonUnsupportedError)
+	}, result, depth, setFlatJSONValue, jsonDepthError, jsonUnsupportedError, jsonEmptyKeyError)
+}
+
+// jsonEmptyKeyError builds the standalone path's empty-object-key error: an
+// empty key has no storable flat name (at the root the entry would vanish or
+// its children merge into the root namespace), so it is rejected loudly,
+// matching the YAML parser's empty-mapping-key rejection.
+func jsonEmptyKeyError(path string) error {
+	return &JSONError{
+		Path:    path,
+		Message: fmt.Sprintf("empty object key %s", emptyKeyLocation(path)),
+	}
 }
 
 // setFlatJSONValue stores a flattened leaf and rejects flat-key collisions:

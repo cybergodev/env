@@ -77,6 +77,11 @@ var Patterns = []string{
 	"AZURE_KEY",
 	"GCP_KEY",
 	"SERVICE_ACCOUNT",
+
+	// HTTP auth header names: the content-scan layer had hand-maintained
+	// "authorization=" spellings while IsKey did not classify the name, so
+	// MaskValue("AUTHORIZATION", token) took the truncating branch.
+	"AUTHORIZATION",
 }
 
 // wordAnchoredPatterns names patterns that IsKey matches only at identifier
@@ -119,7 +124,7 @@ var wordAnchoredSet = func() map[string]bool {
 var sanitizeEqualsPatterns = buildSanitizeEqualsPatterns()
 
 func buildSanitizeEqualsPatterns() []string {
-	out := make([]string, 0, len(Patterns)+2)
+	out := make([]string, 0, len(Patterns))
 	for _, p := range Patterns {
 		lower := strings.ToLower(p)
 		out = append(out, lower+"=")
@@ -132,10 +137,7 @@ func buildSanitizeEqualsPatterns() []string {
 			out = append(out, strings.ReplaceAll(lower, "_", "-")+"=")
 		}
 	}
-	// Deliberate extras beyond the key list: broader spellings the patterns
-	// do not contain and connection-string fields commonly appearing under
-	// otherwise non-sensitive key names.
-	return append(out, "authorization=", "pwd=")
+	return out
 }
 
 // sanitizePatterns extends sanitizeEqualsPatterns for SanitizeForLog with a

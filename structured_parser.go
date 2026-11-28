@@ -58,7 +58,19 @@ func putReaderBuffer(buf *[]byte) {
 // On error it returns the partially-filled buffer alongside the error: the
 // bytes read so far live in the caller's pooled array and must be cleared
 // before that buffer is reused (see putReaderBuffer).
-func readAllInto(buf []byte, r io.Reader) ([]byte, error) {
+//
+// Panic containment (SEC-003): the reader may be user-supplied code. A
+// panicking Read surfaces as an error carrying the same partially-filled
+// buffer — the deferred recover runs when the local buf already holds
+// everything read so far, including any grown array — so the caller's
+// error path still clears and pools the secret-bearing contents instead of
+// losing them to GC un-wiped.
+func readAllInto(buf []byte, r io.Reader) (data []byte, err error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			data, err = buf, panicError("input reader", rec)
+		}
+	}()
 	for {
 		if len(buf) == cap(buf) {
 			// Grow: double the capacity, starting from a sane floor.

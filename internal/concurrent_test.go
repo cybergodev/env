@@ -6,34 +6,36 @@ import (
 	"testing"
 )
 
+// runConcurrent runs fn on workers goroutines, iterations times each, and
+// waits for completion — the shared scaffolding of this file's single-role
+// stress tests (the mixed-role tests inline their own WaitGroups).
+func runConcurrent(workers, iterations int, fn func(j int)) {
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for j := range iterations {
+				fn(j)
+			}
+		})
+	}
+	wg.Wait()
+}
+
 // ============================================================================
 // Concurrent Access Tests for InternKeyBytes
 // ============================================================================
 
 func TestInternKeyBytes_ConcurrentAccess(t *testing.T) {
-	var wg sync.WaitGroup
-	iterations := 1000
-	concurrency := 10
-
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
-				key := "TEST_KEY_" + string(rune('A'+j%26))
-				result := InternKeyBytes([]byte(key))
-				if result != key {
-					t.Errorf("InternKeyBytes(%q) = %q, want %q", key, result, key)
-				}
-			}
-		}(i)
-	}
-
-	wg.Wait()
+	runConcurrent(10, 1000, func(j int) {
+		key := "TEST_KEY_" + string(rune('A'+j%26))
+		if result := InternKeyBytes([]byte(key)); result != key {
+			t.Errorf("InternKeyBytes(%q) = %q, want %q", key, result, key)
+		}
+	})
 }
 
 func TestInternKeyBytes_ConcurrentWithClear(t *testing.T) {
-	for run := 0; run < 10; run++ {
+	for range 10 {
 		ClearInternCache()
 
 		var wg sync.WaitGroup
@@ -41,31 +43,27 @@ func TestInternKeyBytes_ConcurrentWithClear(t *testing.T) {
 		cleared := int64(0)
 
 		// Interners
-		for i := 0; i < 5; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for j := 0; j < iterations; j++ {
+		for range 5 {
+			wg.Go(func() {
+				for range iterations {
 					if got := InternKeyBytes([]byte("TEST_KEY")); got != "TEST_KEY" {
 						t.Errorf("InternKeyBytes concurrent with clear = %q, want %q", got, "TEST_KEY")
 						return
 					}
 				}
-			}()
+			})
 		}
 
 		// Clearers
-		for i := 0; i < 2; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for j := 0; j < iterations/10; j++ {
+		for range 2 {
+			wg.Go(func() {
+				for range iterations / 10 {
 					if atomic.CompareAndSwapInt64(&cleared, 0, 1) {
 						ClearInternCache()
 						atomic.StoreInt64(&cleared, 0)
 					}
 				}
-			}()
+			})
 		}
 
 		wg.Wait()
@@ -99,31 +97,14 @@ func TestExpander_ConcurrentAccess(t *testing.T) {
 		Mode:     ModeAll,
 	})
 
-	var wg sync.WaitGroup
-	iterations := 1000
-	concurrency := 10
-
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
-				_, err := expander.Expand("$VAR1 and $VAR2")
-				if err != nil {
-					t.Errorf("Expand() error = %v", err)
-				}
-			}
-		}()
-	}
-
-	wg.Wait()
+	runConcurrent(10, 1000, func(int) {
+		if _, err := expander.Expand("$VAR1 and $VAR2"); err != nil {
+			t.Errorf("Expand() error = %v", err)
+		}
+	})
 }
 
 func TestDetectCycle_Concurrent(t *testing.T) {
-	var wg sync.WaitGroup
-	iterations := 100
-	concurrency := 5
-
 	// Cyclic map (A→B→A): the concurrent loop keeps its race-detector value,
 	// while the assertions exercise the true path — the previous acyclic map
 	// never returned a cycle at all.
@@ -132,25 +113,16 @@ func TestDetectCycle_Concurrent(t *testing.T) {
 		"B": "$A",
 	}
 
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
-				cycle, found := DetectCycle(vars, nil)
-				if !found {
-					t.Errorf("DetectCycle(cyclic map) found = false, want true")
-					return
-				}
-				if cycle == "" {
-					t.Errorf("DetectCycle(cyclic map) cycle = %q, want non-empty key", cycle)
-					return
-				}
-			}
-		}()
-	}
-
-	wg.Wait()
+	runConcurrent(5, 100, func(int) {
+		cycle, found := DetectCycle(vars, nil, nil)
+		if !found {
+			t.Error("DetectCycle(cyclic map) found = false, want true")
+			return
+		}
+		if cycle == "" {
+			t.Errorf("DetectCycle(cyclic map) cycle = %q, want non-empty key", cycle)
+		}
+	})
 }
 
 // ============================================================================
@@ -165,38 +137,25 @@ func TestAuditor_ConcurrentAccess(t *testing.T) {
 		true,
 	)
 
-	var wg sync.WaitGroup
-	iterations := 1000
-	concurrency := 10
-
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
-				// Nothing disables the auditor or fails the NopHandler in this
-				// test, so all three results are deterministic.
-				if err := auditor.Log(ActionSet, "KEY", "test", true); err != nil {
-					t.Errorf("Log() error = %v, want nil", err)
-					return
-				}
-				if err := auditor.LogError(ActionGet, "KEY", "error"); err != nil {
-					t.Errorf("LogError() error = %v, want nil", err)
-					return
-				}
-				if !auditor.IsEnabled() {
-					t.Errorf("IsEnabled() = false, want true (never disabled in this test)")
-					return
-				}
-			}
-		}()
-	}
-
-	wg.Wait()
+	runConcurrent(10, 1000, func(int) {
+		// Nothing disables the auditor or fails the NopHandler in this
+		// test, so all three results are deterministic.
+		if err := auditor.Log(ActionSet, "KEY", "test", true); err != nil {
+			t.Errorf("Log() error = %v, want nil", err)
+			return
+		}
+		if err := auditor.LogError(ActionGet, "KEY", "error"); err != nil {
+			t.Errorf("LogError() error = %v, want nil", err)
+			return
+		}
+		if !auditor.IsEnabled() {
+			t.Error("IsEnabled() = false, want true (never disabled in this test)")
+		}
+	})
 }
 
 func TestAuditor_ConcurrentWithEnable(t *testing.T) {
-	for run := 0; run < 10; run++ {
+	for range 10 {
 		handler := NewNopHandler()
 		auditor := NewAuditor(handler,
 			func(key string) bool { return false },
@@ -208,26 +167,22 @@ func TestAuditor_ConcurrentWithEnable(t *testing.T) {
 		iterations := 100
 
 		// Loggers
-		for i := 0; i < 5; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for j := 0; j < iterations; j++ {
+		for range 5 {
+			wg.Go(func() {
+				for range iterations {
 					_ = auditor.Log(ActionSet, "KEY", "test", true) // error irrelevant under concurrent stress
 					_ = auditor.IsEnabled()
 				}
-			}()
+			})
 		}
 
 		// Enablers/Disablers
-		for i := 0; i < 2; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for j := 0; j < iterations/10; j++ {
+		for range 2 {
+			wg.Go(func() {
+				for j := range iterations / 10 {
 					auditor.SetEnabled(j%2 == 0)
 				}
-			}()
+			})
 		}
 
 		wg.Wait()
@@ -244,22 +199,10 @@ func TestValidator_ConcurrentAccess(t *testing.T) {
 		MaxValueLength: 4096,
 	})
 
-	var wg sync.WaitGroup
-	iterations := 1000
-	concurrency := 10
-
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
-				_ = validator.ValidateKey("VALID_KEY")
-				_ = validator.ValidateValue("valid value")
-			}
-		}()
-	}
-
-	wg.Wait()
+	runConcurrent(10, 1000, func(int) {
+		_ = validator.ValidateKey("VALID_KEY")
+		_ = validator.ValidateValue("valid value")
+	})
 }
 
 // ============================================================================
@@ -267,29 +210,17 @@ func TestValidator_ConcurrentAccess(t *testing.T) {
 // ============================================================================
 
 func TestPool_ConcurrentAccess(t *testing.T) {
-	var wg sync.WaitGroup
-	iterations := 1000
-	concurrency := 10
+	runConcurrent(10, 1000, func(int) {
+		// Builder pool
+		builder := GetBuilder()
+		builder.WriteString("test")
+		PutBuilder(builder)
 
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
-				// Builder pool
-				builder := GetBuilder()
-				builder.WriteString("test")
-				PutBuilder(builder)
-
-				// Byte slice pool
-				buf := GetByteSlice()
-				*buf = append(*buf, "test"...)
-				PutByteSlice(buf)
-			}
-		}()
-	}
-
-	wg.Wait()
+		// Byte slice pool
+		buf := GetByteSlice()
+		*buf = append(*buf, "test"...)
+		PutByteSlice(buf)
+	})
 }
 
 // ============================================================================
@@ -317,19 +248,7 @@ func TestLineParser_ConcurrentAccess(t *testing.T) {
 		AllowYamlSyntax:   true,
 	}, validator, auditor, expander)
 
-	var wg sync.WaitGroup
-	iterations := 1000
-	concurrency := 10
-
-	for i := 0; i < concurrency; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for j := 0; j < iterations; j++ {
-				_, _, _ = parser.ParseLineBytes([]byte("KEY=value"))
-			}
-		}()
-	}
-
-	wg.Wait()
+	runConcurrent(10, 1000, func(int) {
+		_, _, _ = parser.ParseLineBytes([]byte("KEY=value"))
+	})
 }

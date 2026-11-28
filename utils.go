@@ -377,27 +377,11 @@ func UnmarshalMapWithConfig(cfg Config, data string, format ...FileFormat) (map[
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
-	// Build components and parsers through the same path a Loader uses
-	// (New → buildComponentFactoryWithFS → createParsers), so parsing
-	// behavior is identical to loading one file through a Loader built
-	// from cfg.
-	factory := cfg.buildComponentFactoryWithFS(cfg.FileSystem)
-	if cfg.CustomAuditor == nil {
-		// Factory.Close only tears down the auditor: skip it for a
-		// user-supplied CustomAuditor, which cfg shares with every component
-		// built from it and which outlives this one-shot call.
-		defer func() { _ = factory.Close() }()
-	}
-
-	parsers, err := createParsers(cfg, factory)
+	parsers, cleanup, err := newOneShotParsers(cfg)
 	if err != nil {
 		return nil, err
 	}
-	// One-shot counterpart of Loader.Close's parser cleanup (closeParsers in
-	// env.go): a custom parser registered via RegisterParser may hold
-	// resources, and this path previously dropped them on both the success
-	// and the error path.
-	defer closeParsers(parsers)
+	defer cleanup()
 
 	p, ok := parsers[f]
 	if !ok || p == nil {
@@ -434,6 +418,40 @@ func IsMarshalError(err error) bool {
 // UnmarshalYAMLDocumentsWithConfig.
 type multiDocumentYAMLParser interface {
 	ParseAll(r io.Reader, filename string) ([]map[string]string, error)
+}
+
+// newOneShotParsers is the component bootstrap shared by the one-shot parse
+// APIs (UnmarshalMapWithConfig, UnmarshalYAMLDocumentsWithConfig): the same
+// construction path a Loader uses (New → buildComponentFactoryWithFS →
+// createParsers), so parsing behavior is identical to loading one file
+// through a Loader built from cfg. The returned cleanup releases the
+// parsers and the factory and must be deferred by the caller.
+//
+// Factory teardown is SKIPPED when cfg carries user-owned audit plumbing —
+// a CustomAuditor, or an AuditHandler the built-in auditor wraps. Factory.Close
+// tears the auditor down (and through it the handler), which cfg shares with
+// every component built from it and which outlives a one-shot call: closing
+// it as a side effect of returning dropped every later call's audit events
+// silently. Nothing leaks on the skip: the fallback handler is disposable,
+// and the parsers are closed by cleanup regardless.
+func newOneShotParsers(cfg Config) (map[FileFormat]EnvParser, func(), error) {
+	factory := cfg.buildComponentFactoryWithFS(cfg.FileSystem)
+	closeFactory := cfg.CustomAuditor == nil && cfg.AuditHandler == nil
+
+	parsers, err := createParsers(cfg, factory)
+	if err != nil {
+		if closeFactory {
+			_ = factory.Close() // best-effort cleanup of the audit handler
+		}
+		return nil, nil, err
+	}
+	return parsers, func() {
+		// Loader.Close's order: parsers first, then the factory.
+		closeParsers(parsers)
+		if closeFactory {
+			_ = factory.Close()
+		}
+	}, nil
 }
 
 // UnmarshalYAMLDocuments parses a multi-document YAML stream and returns one
@@ -489,23 +507,11 @@ func UnmarshalYAMLDocumentsWithConfig(cfg Config, data string) ([]map[string]str
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
-	// Build components and parsers through the same path a Loader uses
-	// (New → buildComponentFactoryWithFS → createParsers), so per-document
-	// parsing behavior is identical to loading one file through a Loader
-	// built from cfg.
-	factory := cfg.buildComponentFactoryWithFS(cfg.FileSystem)
-	if cfg.CustomAuditor == nil {
-		// Factory.Close only tears down the auditor: skip it for a
-		// user-supplied CustomAuditor, which cfg shares with every component
-		// built from it and which outlives this one-shot call.
-		defer func() { _ = factory.Close() }()
-	}
-
-	parsers, err := createParsers(cfg, factory)
+	parsers, cleanup, err := newOneShotParsers(cfg)
 	if err != nil {
 		return nil, err
 	}
-	defer closeParsers(parsers)
+	defer cleanup()
 
 	p, ok := parsers[FormatYAML]
 	if !ok || p == nil {

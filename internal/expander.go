@@ -790,9 +790,15 @@ func (e *Expander) buildChain(visited map[string]bool) string {
 
 // DetectCycle checks if expanding the given variables would cause a cycle.
 // The noExpand set names keys whose values are literal (single-quoted) and
-// contribute no dependency edges; nil considers every key.
+// contribute no dependency edges; nil considers every key. validKey is the
+// key-validity rule braced references must satisfy to count as edges — the
+// same gate the expander applies before following ${...}; nil uses the
+// default charset (isValidDefaultKey).
 // Returns the key that causes the cycle and true if a cycle is detected.
-func DetectCycle(vars map[string]string, noExpand map[string]struct{}) (string, bool) {
+func DetectCycle(vars map[string]string, noExpand map[string]struct{}, validKey func(string) bool) (string, bool) {
+	if validKey == nil {
+		validKey = isValidDefaultKey
+	}
 	// Use pooled maps to reduce allocations
 	visited := getVisitedMap()
 	inStack := getVisitedMap()
@@ -852,6 +858,18 @@ func DetectCycle(vars map[string]string, noExpand map[string]struct{}) (string, 
 					// rejecting the whole file.
 					if end := findClosingBrace(value[i:]); end != -1 {
 						refKey, _, _, _ = parseBraceOperator(value[i+2 : i+end])
+						// Same invalid-key rule as the braced expansion paths:
+						// an invalid key is emitted verbatim and never
+						// followed, so it contributes no edge here either.
+						// Without the gate a braced ref to a key outside the
+						// grammar — reachable with a CustomValidator laxer
+						// than KeyPattern (hyphenated/dotted keys in the map)
+						// — fabricated a phantom edge and could close a
+						// cycle on a file that expands finitely (the same
+						// drift class as the single-colon fix above).
+						if refKey != "" && !validKey(refKey) {
+							refKey = ""
+						}
 						// Skip past '}': references inside operator default
 						// text (${B:-$C}) are conditional, not unconditional
 						// edges. Continuing the scan at i+1 made the $C in
@@ -956,8 +974,10 @@ func (e *Expander) ExpandAllInMap(vars map[string]string, noExpand map[string]st
 		return vars, nil
 	}
 
-	// Check for cycles only when expansion is needed
-	if cycle, found := DetectCycle(vars, noExpand); found {
+	// Check for cycles only when expansion is needed; the edge set uses the
+	// expander's own key grammar so it cannot fabricate edges expansion
+	// never follows.
+	if cycle, found := DetectCycle(vars, noExpand, e.validKey); found {
 		return nil, &ExpansionError{
 			Key:   cycle,
 			Chain: "cycle detected",

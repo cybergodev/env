@@ -277,15 +277,30 @@ func TestDetectCycle(t *testing.T) {
 		{name: "single-colon ref is not an edge", vars: map[string]string{"A": "${A:x}"}, hasCycle: false},
 		{name: "single-colon default across two keys", vars: map[string]string{"URL": "${HOST:localhost:8080}", "HOST": "$URL"}, hasCycle: false},
 		{name: "valid operator still closes a cycle", vars: map[string]string{"A": "${A:-x}"}, hasCycle: true},
+		// PIN: an invalid braced key is emitted verbatim by the expander and
+		// contributes no edge — the gate previously applied only to operator
+		// spellings, so a braced ref to a key outside the grammar fabricated
+		// a phantom edge (X -> A-B -> X here) and rejected a file that
+		// expands finitely.
+		{name: "invalid braced key is not an edge", vars: map[string]string{"X": "${A-B}", "A-B": "$X"}, hasCycle: false},
+		{name: "invalid dotted braced key is not an edge", vars: map[string]string{"X": "${A.B}", "A.B": "$X"}, hasCycle: false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, found := DetectCycle(tt.vars, nil)
+			_, found := DetectCycle(tt.vars, nil, nil)
 			if found != tt.hasCycle {
 				t.Errorf("DetectCycle() found = %v, want %v", found, tt.hasCycle)
 			}
 		})
+	}
+
+	// The gate must respect the caller's grammar: under a validity rule that
+	// admits hyphenated keys (a CustomValidator laxer than KeyPattern), the
+	// same graph IS a cycle — the ref is followable in that grammar.
+	hyphenOK := func(string) bool { return true }
+	if _, found := DetectCycle(map[string]string{"X": "${A-B}", "A-B": "$X"}, nil, hyphenOK); !found {
+		t.Error("DetectCycle(custom grammar) found = false, want true (ref is valid under the caller's rule)")
 	}
 }
 
@@ -889,7 +904,7 @@ func TestDetectCycle_DeepChainNoCycle(t *testing.T) {
 	}
 	vars["A1100"] = "x"
 
-	if key, found := DetectCycle(vars, nil); found {
+	if key, found := DetectCycle(vars, nil, nil); found {
 		t.Errorf("DetectCycle(1100-link acyclic chain) = (%q, true), want no cycle", key)
 	}
 }

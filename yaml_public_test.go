@@ -821,6 +821,79 @@ type errWriter struct{}
 
 func (errWriter) Write([]byte) (int, error) { return 0, errors.New("writer boom") }
 
+// countDownWriter succeeds for the first n Write calls, then fails: the
+// encoder's document separator for the SECOND document is a separate Write,
+// so n=1 lets document one through and fails exactly at the separator.
+type countDownWriter struct{ n int }
+
+func (w *countDownWriter) Write(p []byte) (int, error) {
+	if w.n <= 0 {
+		return 0, errors.New("write boom")
+	}
+	w.n--
+	return len(p), nil
+}
+
+// TestYAMLEncoderSecondDocumentWriteError pins writeDocument's separator
+// branch: the "---\n" emitted before every document after the first is a
+// distinct Write whose failure must surface from Encode (the round-trip and
+// input-error tests only ever fail the FIRST write).
+func TestYAMLEncoderSecondDocumentWriteError(t *testing.T) {
+	enc := env.NewYAMLEncoder(&countDownWriter{n: 1})
+	if err := enc.Encode(map[string]string{"A": "1"}); err != nil {
+		t.Fatalf("Encode() #1 error = %v", err)
+	}
+	if err := enc.Encode(map[string]string{"B": "2"}); err == nil {
+		t.Error("Encode() #2 (separator write fails) = nil, want the write error")
+	}
+}
+
+// TestYAMLDecoderZeroConfigAndStreamErrors pins the decoder's remaining
+// construction and decode boundaries: a passed zero Config means
+// DefaultConfig, a PARSE failure inside a later document surfaces from
+// Decode (stream.Next error propagation — distinct from the per-document
+// validation error), and a flatten collision inside a later document
+// surfaces from Decode (FlattenYAML error propagation).
+func TestYAMLDecoderZeroConfigAndStreamErrors(t *testing.T) {
+	dec, err := env.NewYAMLDecoder(strings.NewReader("a: 1\n"), env.Config{})
+	if err != nil {
+		t.Fatalf("NewYAMLDecoder(zero Config) error = %v", err)
+	}
+	defer func() { _ = dec.Close() }()
+	if _, err := dec.Decode(); err != nil {
+		t.Fatalf("Decode() through the default config error = %v", err)
+	}
+	if _, err := dec.Decode(); !errors.Is(err, io.EOF) {
+		t.Errorf("Decode() at stream end = %v, want io.EOF", err)
+	}
+
+	cfg := env.DefaultConfig()
+	cfg.DuplicateKeyPolicy = env.DuplicateKeyError
+	dec, err = env.NewYAMLDecoder(strings.NewReader("a: 1\n---\nb: 1\nb: 2\n"), cfg)
+	if err != nil {
+		t.Fatalf("NewYAMLDecoder() error = %v", err)
+	}
+	defer func() { _ = dec.Close() }()
+	if _, err := dec.Decode(); err != nil {
+		t.Fatalf("Decode() #1 error = %v", err)
+	}
+	if _, err := dec.Decode(); err == nil || errors.Is(err, io.EOF) {
+		t.Errorf("Decode() #2 (duplicate key under Error policy) = %v, want the parse error", err)
+	}
+
+	dec, err = env.NewYAMLDecoder(strings.NewReader("a: 1\n---\nb_x: 1\nb:\n  x: 2\n"))
+	if err != nil {
+		t.Fatalf("NewYAMLDecoder() error = %v", err)
+	}
+	defer func() { _ = dec.Close() }()
+	if _, err := dec.Decode(); err != nil {
+		t.Fatalf("Decode() #1 error = %v", err)
+	}
+	if _, err := dec.Decode(); err == nil || errors.Is(err, io.EOF) {
+		t.Errorf("Decode() #2 (flat-key collision) = %v, want the flatten error", err)
+	}
+}
+
 // TestSEC003_YAMLDecoderEncoderNilReceiver pins the nil/zero-value receiver
 // contract (SEC-003): Decode/DecodeInto/Close on a nil or never-constructed
 // YAMLDecoder and Encode on a nil or writer-less YAMLEncoder fail soft

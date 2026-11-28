@@ -5,7 +5,9 @@ package internal
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -18,11 +20,6 @@ func MarshalEnv(m map[string]string, sorted bool) (string, error) {
 	// Calculate exact size needed to avoid grow calls
 	totalSize := 0
 	for k, v := range m {
-		// SECURITY (SEC-06): reject keys that cannot survive a re-parse
-		// before emitting anything.
-		if err := validateEnvKeyForMarshal(k); err != nil {
-			return "", err
-		}
 		keys = append(keys, k)
 		// key + '=' + escaped_value + '\n'
 		// Estimate escape overhead: special chars might double in size
@@ -31,6 +28,16 @@ func MarshalEnv(m map[string]string, sorted bool) (string, error) {
 			estimatedValueLen = estimatedValueLen*2 + 2 // +2 for quotes
 		}
 		totalSize += len(k) + 1 + estimatedValueLen + 1 // key + = + value + \n
+	}
+
+	// SECURITY (SEC-06): reject keys that cannot survive a re-parse before
+	// emitting anything. Validated in sorted key order: map iteration is
+	// randomized, so with several offending keys the REPORTED error
+	// alternated across runs (the emit loop already sorts when sorted=true).
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		if err := validateEnvKeyForMarshal(k); err != nil {
+			return "", err
+		}
 	}
 
 	if sorted {
@@ -309,11 +316,13 @@ func marshalToJSON(m map[string]string, sorted bool) ([]byte, error) {
 
 	// SECURITY (SEC-06): reject keys and values that cannot survive a
 	// re-parse before emitting anything, mirroring the .env and YAML writers.
-	for k, v := range m {
+	// Sorted key order keeps the REPORTED error deterministic when several
+	// entries offend (map iteration is randomized).
+	for _, k := range slices.Sorted(maps.Keys(m)) {
 		if err := validateJSONKeyForMarshal(k); err != nil {
 			return nil, err
 		}
-		if err := validateValueForMarshal(v); err != nil {
+		if err := validateValueForMarshal(m[k]); err != nil {
 			return nil, err
 		}
 	}
@@ -399,14 +408,6 @@ func setNestedValue(m map[string]interface{}, key, value string) {
 	nestFlatKey(m, key, value, inferJSONType)
 }
 
-// inferJSONType converts a string to a typed JSON value only when the
-// conversion round-trips: the canonical re-rendering must equal the input
-// string, so a Marshal→load cycle returns the original value ("7"→7,
-// "0.1"→0.1). Non-canonical spellings ("007", "1.50", "1e3", "+5", "-0")
-// stay strings, mirroring escapeYAMLValue, which quotes number-like YAML
-// scalars for the same reason. "true"/"false" re-render identically and stay
-// typed. "null" is NOT converted: JSON null reloads as "" (NullAsEmpty), so
-// typing it would silently rewrite the value.
 // validateValueForMarshal rejects values containing bytes the loader's own
 // baseline (badCharTable) rejects in every format — the value-side SEC-06
 // gate shared by the JSON and YAML writers (.env enforces the same set inline
@@ -427,6 +428,14 @@ func validateValueForMarshal(value string) error {
 	return nil
 }
 
+// inferJSONType converts a string to a typed JSON value only when the
+// conversion round-trips: the canonical re-rendering must equal the input
+// string, so a Marshal→load cycle returns the original value ("7"→7,
+// "0.1"→0.1). Non-canonical spellings ("007", "1.50", "1e3", "+5", "-0")
+// stay strings, mirroring escapeYAMLValue, which quotes number-like YAML
+// scalars for the same reason. "true"/"false" re-render identically and stay
+// typed. "null" is NOT converted: JSON null reloads as "" (NullAsEmpty), so
+// typing it would silently rewrite the value.
 func inferJSONType(value string) interface{} {
 	// Empty string
 	if value == "" {
@@ -491,12 +500,14 @@ func marshalToYAML(m map[string]string, sorted bool) (string, error) {
 	}
 
 	// SECURITY (SEC-06): reject keys and values that cannot survive a
-	// re-parse before emitting anything.
-	for k, v := range m {
+	// re-parse before emitting anything. Sorted key order keeps the REPORTED
+	// error deterministic when several entries offend (map iteration is
+	// randomized).
+	for _, k := range slices.Sorted(maps.Keys(m)) {
 		if err := validateYAMLKeyForMarshal(k); err != nil {
 			return "", err
 		}
-		if err := validateValueForMarshal(v); err != nil {
+		if err := validateValueForMarshal(m[k]); err != nil {
 			return "", err
 		}
 	}
@@ -516,7 +527,9 @@ func marshalToYAML(m map[string]string, sorted bool) (string, error) {
 
 	buf := GetBuilder()
 	defer PutBuilder(buf)
-	writeYAMLNode(buf, tree, 0)
+	if err := writeYAMLNode(buf, tree, 0); err != nil {
+		return "", err
+	}
 	return buf.String(), nil
 }
 
@@ -528,8 +541,12 @@ func setNestedYAMLValue(m map[string]interface{}, key, value string) {
 
 // writeYAMLNode emits one tree level with keys sorted for deterministic
 // output. Scalar leaves end their line via writeYAMLScalar (which may open a
-// literal block); map leaves recurse one indentation level deeper.
-func writeYAMLNode(buf *strings.Builder, node map[string]interface{}, indent int) {
+// literal block); map leaves recurse one indentation level deeper. Any other
+// leaf type is an error, failing closed like the read-side flatteners do —
+// today only strings can reach a leaf (setNestedYAMLValue's identity
+// converter), and silently dropping a future typed leaf would lose data
+// without a signal.
+func writeYAMLNode(buf *strings.Builder, node map[string]interface{}, indent int) error {
 	keys := make([]string, 0, len(node))
 	for k := range node {
 		keys = append(keys, k)
@@ -543,15 +560,20 @@ func writeYAMLNode(buf *strings.Builder, node map[string]interface{}, indent int
 			buf.WriteString(pad)
 			buf.WriteString(k)
 			buf.WriteString(":\n")
-			writeYAMLNode(buf, v, indent+1)
+			if err := writeYAMLNode(buf, v, indent+1); err != nil {
+				return err
+			}
 		case string:
 			buf.WriteString(pad)
 			buf.WriteString(k)
 			buf.WriteString(": ")
 			writeYAMLScalar(buf, v, indent+1)
 			buf.WriteByte('\n')
+		default:
+			return fmt.Errorf("marshal YAML: key %q has unsupported leaf type %T", k, v)
 		}
 	}
+	return nil
 }
 
 // writeYAMLScalar writes v after "KEY: " on the current line. A multi-line

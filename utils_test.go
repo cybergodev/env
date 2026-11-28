@@ -1974,3 +1974,92 @@ func TestClearInternCache(t *testing.T) {
 		}
 	}
 }
+
+// closeTrackingWriter records whether Close was called — the observation
+// point for one-shot audit-plumbing ownership.
+type closeTrackingWriter struct {
+	buf    strings.Builder
+	closed bool
+}
+
+func (w *closeTrackingWriter) Write(p []byte) (int, error) {
+	if w.closed {
+		return 0, errors.New("write on closed writer")
+	}
+	return w.buf.Write(p)
+}
+
+func (w *closeTrackingWriter) Close() error {
+	w.closed = true
+	return nil
+}
+
+// TestOneShot_DoesNotCloseUserAuditHandler pins the one-shot ownership rule:
+// UnmarshalMapWithConfig / UnmarshalYAMLDocumentsWithConfig never close
+// user-owned audit plumbing. Factory.Close tears the auditor down (and
+// through it the handler's writer); the skip guard previously covered only
+// CustomAuditor, so a shared AuditHandler was closed as a side effect of the
+// FIRST call returning and every later call's audit events were silently
+// dropped.
+func TestOneShot_DoesNotCloseUserAuditHandler(t *testing.T) {
+	w := &closeTrackingWriter{}
+	cfg := DefaultConfig()
+	cfg.AuditHandler = NewJSONAuditHandler(w)
+	cfg.AuditEnabled = true
+
+	for i := 1; i <= 2; i++ {
+		if _, err := UnmarshalMapWithConfig(cfg, "A=1\n", FormatEnv); err != nil {
+			t.Fatalf("call %d: UnmarshalMapWithConfig() error = %v", i, err)
+		}
+	}
+	if w.closed {
+		t.Error("one-shot parse closed the user-supplied AuditHandler's writer")
+	}
+	if w.buf.Len() == 0 {
+		t.Error("no audit events recorded — the handler was dead by the second call")
+	}
+
+	// Same rule for the multi-document one-shot.
+	if _, err := UnmarshalYAMLDocumentsWithConfig(cfg, "a: 1\n"); err != nil {
+		t.Fatalf("UnmarshalYAMLDocumentsWithConfig() error = %v", err)
+	}
+	if w.closed {
+		t.Error("multi-document one-shot parse closed the user-supplied AuditHandler's writer")
+	}
+}
+
+// TestUnmarshalYAMLDocumentsWithConfig_ZeroAndFactoryError pins the one-shot
+// multi-document API's remaining branches: a passed zero Config is replaced
+// by DefaultConfig, and a parser factory returning an error makes the call
+// fail — with the parser the factory handed back alongside the error CLOSED
+// (createParsers' resource-cleanup branch for erroring factories).
+func TestUnmarshalYAMLDocumentsWithConfig_ZeroAndFactoryError(t *testing.T) {
+	docs, err := UnmarshalYAMLDocumentsWithConfig(Config{}, "a: 1\n---\nb: 2\n")
+	if err != nil {
+		t.Fatalf("UnmarshalYAMLDocumentsWithConfig(zero Config) error = %v", err)
+	}
+	if len(docs) != 2 || docs[0]["A"] != "1" || docs[1]["B"] != "2" {
+		t.Errorf("docs = %v, want two documents through the default config", docs)
+	}
+
+	factoryErr := errors.New("factory boom")
+	closed := false
+	if err := ForceRegisterParser(FormatYAML, func(cfg Config, factory *ComponentFactory) (EnvParser, error) {
+		return closableParser{closed: &closed}, factoryErr // parser AND error: the parser must be closed
+	}); err != nil {
+		t.Fatalf("ForceRegisterParser() error = %v", err)
+	}
+	defer func() {
+		// Restore the built-in YAML parser — the registry is process-global.
+		_ = ForceRegisterParser(FormatYAML, func(cfg Config, factory *ComponentFactory) (EnvParser, error) {
+			return newYAMLParserWithFactory(cfg, factory)
+		})
+	}()
+
+	if _, err := UnmarshalYAMLDocumentsWithConfig(DefaultConfig(), "a: 1\n"); err == nil || !errors.Is(err, factoryErr) {
+		t.Errorf("UnmarshalYAMLDocumentsWithConfig(failing factory) = %v, want the factory error", err)
+	}
+	if !closed {
+		t.Error("parser returned alongside the factory error was not closed")
+	}
+}

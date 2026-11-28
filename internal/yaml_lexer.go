@@ -30,7 +30,7 @@ func getLexerBuffer() *bytes.Buffer {
 }
 
 // putLexerBuffer returns a bytes.Buffer to the pool.
-// Buffers with capacity exceeding 4096 bytes are discarded
+// Buffers with capacity exceeding MaxPooledByteSliceSize are discarded
 // to prevent memory bloat.
 func putLexerBuffer(buf *bytes.Buffer) {
 	if buf == nil {
@@ -45,8 +45,7 @@ func putLexerBuffer(buf *bytes.Buffer) {
 	if b := buf.Bytes(); b != nil {
 		clear(b[:cap(b)])
 	}
-	// Don't pool very large buffers
-	if buf.Cap() <= 4096 {
+	if buf.Cap() <= MaxPooledByteSliceSize {
 		lexerBufferPool.Put(buf)
 	}
 }
@@ -207,7 +206,20 @@ func (l *Lexer) NextToken() (Token, error) {
 // nextToken reads and returns the next token.
 func (l *Lexer) nextToken() (Token, error) {
 	// Skip whitespace except newlines
+	wsStart := l.pos
 	l.skipSpaces()
+	// YAML forbids tabs in indentation. handleNewline's indent counter
+	// rejects them on continuation lines; this dispatch-side twin catches the
+	// first line of input (and any path that bypasses handleNewline), where a
+	// leading tab run would otherwise be silently skipped as separation.
+	if l.pos > wsStart && l.tabIndentViolation(wsStart) {
+		return Token{}, &YAMLError{
+			Line:   l.line,
+			Column: l.column,
+			Message: "tab character in indentation (YAML allows tabs only as separation between tokens, " +
+				"never as indentation)",
+		}
+	}
 
 	if l.pos >= len(l.input) {
 		l.eof = true
@@ -254,6 +266,9 @@ func (l *Lexer) nextToken() (Token, error) {
 
 	// Handle array item
 	if ch == '-' && l.isDashStart() {
+		if err := l.checkSameLineKeyDash(); err != nil {
+			return Token{}, err
+		}
 		return l.scanDash()
 	}
 
@@ -305,10 +320,21 @@ countLoop:
 			l.pos++
 			l.column++
 		case '\t':
-			// Treat tab as 2 spaces
-			newIndent += 2
+			// YAML forbids tabs in indentation: they may separate tokens on a
+			// line but never contribute to indent. The old width-2 arithmetic
+			// nested tab-indented lines by aliasing columns, diverging from
+			// every real YAML parser (which rejects the file). Whitespace-only
+			// lines keep tolerating tabs — they carry no structure.
+			if l.lineHasContentAfter() {
+				return Token{}, &YAMLError{
+					Line:   l.line,
+					Column: l.column,
+					Message: "tab character in indentation (YAML allows tabs only as separation between tokens, " +
+						"never as indentation)",
+				}
+			}
 			l.pos++
-			l.column += 2
+			l.column++
 		case '\n', '\r':
 			// Empty line, continue to next
 			if ch == '\r' && l.pos+1 < len(l.input) && l.input[l.pos+1] == '\n' {
@@ -389,6 +415,56 @@ countLoop:
 	return Token{Type: TokenNewline, Line: startLine, Column: l.column}, nil
 }
 
+// atLineContentStart reports whether l.pos begins its line's content: only
+// whitespace (or nothing) precedes it back to a line break or start of
+// input. Document markers are recognized only in this position — the old
+// "preceded by whitespace" clause also matched the value slot after
+// "key: ", where real YAML treats --- and ... as plain scalars, so "a: ..."
+// silently loaded an empty value and "a: ---" misreported a second
+// document.
+func (l *Lexer) atLineContentStart() bool {
+	i := l.pos
+	for i > 0 && (l.input[i-1] == ' ' || l.input[i-1] == '\t') {
+		i--
+	}
+	if i == 0 {
+		return true
+	}
+	b := l.input[i-1]
+	return b == '\n' || b == '\r'
+}
+
+// lineHasContentAfter reports whether any non-whitespace character remains on
+// the current line at or after l.pos (a comment counts as content).
+func (l *Lexer) lineHasContentAfter() bool {
+	for i := l.pos; i < len(l.input); i++ {
+		switch l.input[i] {
+		case ' ', '\t':
+			continue
+		case '\n', '\r':
+			return false
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// tabIndentViolation reports whether the just-skipped whitespace run
+// wsStart..l.pos is line-leading indentation containing a tab in front of
+// content — the dispatch-side twin of handleNewline's in-loop rejection.
+func (l *Lexer) tabIndentViolation(wsStart int) bool {
+	if !l.atLineContentStart() {
+		return false
+	}
+	for i := wsStart; i < l.pos; i++ {
+		if l.input[i] == '\t' {
+			return l.lineHasContentAfter()
+		}
+	}
+	return false
+}
+
 // isDocumentStart checks if current position is a document separator.
 func (l *Lexer) isDocumentStart() bool {
 	if l.pos+2 >= len(l.input) {
@@ -396,8 +472,7 @@ func (l *Lexer) isDocumentStart() bool {
 	}
 	// Check for ---
 	if l.input[l.pos] == '-' && l.input[l.pos+1] == '-' && l.input[l.pos+2] == '-' {
-		// Must be at start of line or after whitespace
-		if l.column == 1 || (l.pos > 0 && (l.input[l.pos-1] == ' ' || l.input[l.pos-1] == '\t')) {
+		if l.atLineContentStart() {
 			// Check what follows
 			if l.pos+3 >= len(l.input) {
 				return true
@@ -418,15 +493,15 @@ func (l *Lexer) scanDocumentStart() (Token, error) {
 }
 
 // isDocumentEnd checks if current position is a document end marker (...).
-// Mirrors isDocumentStart: at the start of a line or after whitespace, and
-// the marker must be followed by whitespace or end of input, so "...text"
-// stays plain data.
+// Mirrors isDocumentStart: the marker must begin its line's content
+// (atLineContentStart) and be followed by whitespace or end of input, so
+// "...text" and a value-position "..." both stay plain data.
 func (l *Lexer) isDocumentEnd() bool {
 	if l.pos+2 >= len(l.input) {
 		return false
 	}
 	if l.input[l.pos] == '.' && l.input[l.pos+1] == '.' && l.input[l.pos+2] == '.' {
-		if l.column == 1 || (l.pos > 0 && (l.input[l.pos-1] == ' ' || l.input[l.pos-1] == '\t')) {
+		if l.atLineContentStart() {
 			if l.pos+3 >= len(l.input) {
 				return true
 			}
@@ -452,6 +527,29 @@ func (l *Lexer) isDashStart() bool {
 	}
 	next := l.input[l.pos+1]
 	return next == ' ' || next == '\t' || next == '\n' || next == '\r'
+}
+
+// checkSameLineKeyDash rejects a block-sequence dash in the value slot of a
+// mapping entry ("key: - item"): real YAML does not allow a block sequence
+// to start on the same line as its key, and loading it as an array silently
+// changed the document's shape. Same-line dashes stay legitimate after a
+// parent dash ("- - x", nested sequences) and after a document marker
+// ("--- - x"), so the rejection keys on the key's colon being the nearest
+// preceding non-space character on the line.
+func (l *Lexer) checkSameLineKeyDash() error {
+	i := l.pos
+	for i > 0 && (l.input[i-1] == ' ' || l.input[i-1] == '\t') {
+		i--
+	}
+	if i > 0 && l.input[i-1] == ':' {
+		return &YAMLError{
+			Line:   l.line,
+			Column: l.column,
+			Message: "a block sequence entry (-) cannot start on the same line as its mapping key; " +
+				"move the dash to the next line",
+		}
+	}
+	return nil
 }
 
 // scanDash scans an array item marker.
@@ -915,6 +1013,9 @@ func (l *Lexer) scanBlockScalar(style, chomp byte, explicitIndent int, startLine
 	var lines []string // content lines, blockIndent stripped
 	pendingBlanks := 0 // blank lines waiting to be flushed before content
 	blockIndent := -1  // auto-detected from the first content line
+	// lastUnterminated records that the final content line ran into EOF
+	// without a line break; chomping must not add one the file lacks.
+	lastUnterminated := false
 	if explicitIndent > 0 {
 		blockIndent = parentIndent + explicitIndent
 	}
@@ -925,29 +1026,33 @@ func (l *Lexer) scanBlockScalar(style, chomp byte, explicitIndent int, startLine
 		for j < len(l.input) && l.input[j] == ' ' {
 			j++
 		}
+		// The line ends at the first '\r' or '\n' — the rest of the lexer
+		// (handleNewline, scanKey/scanValue/scanComment) treats a lone CR as
+		// a line break, and an '\n'-only stop let CR-only files run every
+		// "line" to the next LF, silently swallowing later keys into the
+		// scalar body.
 		eol := j
-		for eol < len(l.input) && l.input[eol] != '\n' {
+		for eol < len(l.input) && l.input[eol] != '\n' && l.input[eol] != '\r' {
 			eol++
 		}
-		// Classify CRLF lines by the CR-trimmed content: a "\r\n" line must
-		// count as blank, not as an indent-0 terminator (block scalars on
-		// Windows line endings would otherwise truncate at the first blank
-		// line), and a spaces-only CRLF line must count as blank exactly
-		// like its LF counterpart. LF-only lines are unaffected.
-		rest := eol - j // bytes after the indent run
-		if rest == 1 && l.input[j] == '\r' {
-			rest = 0 // the CR of a CRLF terminator is not content
-		}
 
-		if eol == j || rest == 0 {
-			// Blank line (nothing after the indent run, or only the CR of a
-			// CRLF terminator). A final whitespace-only line at EOF ends the
-			// block instead.
+		if eol == j {
+			// Blank line (nothing after the indent run — an empty LF line or
+			// a bare CR/CRLF terminator, which carries no content). A final
+			// whitespace-only line at EOF ends the block instead.
 			if eol >= len(l.input) {
 				l.pos = len(l.input)
 				break
 			}
-			l.pos = eol + 1
+			l.pos = eol
+			if l.input[l.pos] == '\r' {
+				l.pos++
+				if l.pos < len(l.input) && l.input[l.pos] == '\n' {
+					l.pos++
+				}
+			} else {
+				l.pos++
+			}
 			l.line++
 			l.column = 1
 			pendingBlanks++
@@ -989,20 +1094,36 @@ func (l *Lexer) scanBlockScalar(style, chomp byte, explicitIndent int, startLine
 		}
 
 		// Content line: strip the block indentation. Every line reaching
-		// here is at least blockIndent deep, so the strip is uniform.
+		// here is at least blockIndent deep, so the strip is uniform. eol
+		// already excludes the terminator (it stops AT the first '\r' or
+		// '\n'), so no trailing-CR trim is needed.
 		start := lineStart + blockIndent
-		end := eol
-		if end > start && l.input[end-1] == '\r' {
-			end--
-		}
 		for k := 0; k < pendingBlanks; k++ {
 			lines = append(lines, "")
 		}
 		pendingBlanks = 0
-		lines = append(lines, string(l.input[start:end]))
+		lines = append(lines, string(l.input[start:eol]))
 
 		prevNewline = eol
-		l.pos = eol + 1
+		// Advance past the line terminator, treating "\r\n" as ONE: a plain
+		// +1 on CRLF would land on the orphan '\n' and count a phantom
+		// blank line per content line.
+		l.pos = eol
+		if l.pos >= len(l.input) {
+			// Content runs to EOF with no terminator: clip/keep must not
+			// invent a trailing break the file does not have, and the EOF
+			// position/line must stay on this content line.
+			lastUnterminated = true
+			break
+		}
+		if l.input[l.pos] == '\r' {
+			l.pos++
+			if l.pos < len(l.input) && l.input[l.pos] == '\n' {
+				l.pos++
+			}
+		} else {
+			l.pos++
+		}
 		l.line++
 		l.column = 1
 	}
@@ -1041,8 +1162,9 @@ func (l *Lexer) scanBlockScalar(style, chomp byte, explicitIndent int, startLine
 		// The conditional newline terminates the CONTENT; with no content
 		// lines the trailing blanks ARE the content and the loop below
 		// already emits exactly them ("|+" over two blank lines yields "\n\n",
-		// not "\n\n\n" — matches yaml.v3).
-		if hasContent {
+		// not "\n\n\n" — matches yaml.v3). An unterminated final content
+		// line contributes no break (there is none to keep).
+		if hasContent && !lastUnterminated {
 			b.WriteByte('\n')
 		}
 		for k := 0; k < pendingBlanks; k++ {
@@ -1050,7 +1172,9 @@ func (l *Lexer) scanBlockScalar(style, chomp byte, explicitIndent int, startLine
 		}
 		value = b.String()
 	default: // clip (YAML default): exactly one trailing newline
-		if hasContent {
+		// Clip preserves the final line break only when one exists: a final
+		// content line that runs into EOF without a break stays unbroken.
+		if hasContent && !lastUnterminated {
 			value = value + "\n"
 		}
 	}

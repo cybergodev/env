@@ -365,7 +365,17 @@ func flattenInlineJSON(jsonStr, prefix string, cfg YAMLFlattenConfig, result map
 		numberAsString: cfg.NumberAsString,
 		delim:          cfg.KeyDelimiter,
 		indexFmt:       cfg.ArrayIndexFormat,
-	}, result, depth, setFlatYAMLValue, yamlDepthError, yamlUnsupportedError)
+	}, result, depth, setFlatYAMLValue, yamlDepthError, yamlUnsupportedError, yamlEmptyKeyError)
+}
+
+// yamlEmptyKeyError builds the inline path's empty-key error for flow
+// collections and inline JSON, matching the block parser's loud empty-key
+// rejection (yaml_parser.go's "mapping key is empty").
+func yamlEmptyKeyError(path string) error {
+	return &YAMLError{
+		Path:    path,
+		Message: fmt.Sprintf("empty mapping key %s", emptyKeyLocation(path)),
+	}
 }
 
 // yamlDepthError builds the inline path's depth-limit error.

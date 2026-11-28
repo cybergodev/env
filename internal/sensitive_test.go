@@ -28,6 +28,12 @@ func TestIsKey(t *testing.T) {
 		{"COOKIE_SECRET", true},
 		{"PASSPHRASE", true},
 
+		// PIN: AUTHORIZATION classifies as a key, not only as a sanitize
+		// "authorization=" form — previously MaskValue("AUTHORIZATION",
+		// token) took the truncating branch while TOKEN got [MASKED].
+		{"AUTHORIZATION", true},
+		{"PROXY_AUTHORIZATION", true},
+
 		// SECURITY: DATABASE_URL is now considered sensitive because
 		// it typically contains credentials (e.g., postgresql://user:password@host/db)
 		{"DATABASE_URL", true},
@@ -140,6 +146,16 @@ func TestMaskValue(t *testing.T) {
 			value:      "Server=db;Pwd=hunter2;Extra=1",
 			contains:   "[MASKED]",
 			notContain: "hunter2",
+		},
+		{
+			// PIN: an Authorization header value masks in full instead of
+			// exposing the bearer token's first ~17 characters through the
+			// truncating branch.
+			name:       "authorization header value fully masked",
+			key:        "AUTHORIZATION",
+			value:      "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+			contains:   "MASKED",
+			notContain: "eyJhbGciOiJIUzI1NiIs",
 		},
 	}
 
@@ -255,6 +271,17 @@ func TestPatternsList(t *testing.T) {
 		if pattern != strings.ToUpper(pattern) {
 			t.Errorf("Pattern %q should be uppercase", pattern)
 		}
+	}
+
+	// PIN: the derived equals-form list carries no duplicate entries — a
+	// hand-appended extra that Patterns already derives (the former pwd=)
+	// made every SanitizeForLog call scan and record the same region twice.
+	seen := make(map[string]bool, len(sanitizeEqualsPatterns))
+	for _, p := range sanitizeEqualsPatterns {
+		if seen[p] {
+			t.Errorf("sanitizeEqualsPatterns contains duplicate %q", p)
+		}
+		seen[p] = true
 	}
 }
 
