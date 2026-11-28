@@ -49,7 +49,11 @@ func (v *PathValidator) Validate(filename string) error {
 		return err
 	}
 	// SECURITY: Resolve and validate symlinks to prevent symlink escape attacks
-	// A symlink within the allowed directory could point outside the intended scope
+	// A symlink within the allowed directory could point outside the intended scope.
+	// RESIDUAL RACE: this is check-then-use — a component swapped to an
+	// escaping symlink between Validate and the caller's Open is followed by
+	// that Open unvalidated; closing it requires validating the opened handle
+	// (or opening via os.OpenRoot), not the path string.
 	return v.validateSymlinks(filepath.Clean(filename))
 }
 
@@ -165,8 +169,11 @@ func (v *PathValidator) ValidateStatic(filename string) error {
 		}
 	}
 
-	// SECURITY: On Windows, check for reserved device names
-	// These names are reserved in any directory and cannot be used as filenames
+	// SECURITY: check for reserved device names on every platform. The names
+	// (CON, PRN, AUX, NUL, COM1..9, LPT1..9) are reserved on Windows in any
+	// directory; on Unix the check is deliberate defense-in-depth over-
+	// blocking (a file literally named "aux.env" or "nul.txt" is rejected),
+	// pinned by TestCheckReservedDeviceNames.
 	// See: https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file
 	if err := v.checkReservedDeviceNames(filename); err != nil {
 		return err

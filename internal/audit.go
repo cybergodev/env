@@ -70,6 +70,10 @@ type JSONHandler struct {
 }
 
 // NewJSONHandler creates a new JSONHandler.
+//
+// OWNERSHIP: the handler takes ownership of w — Close (including the one
+// reached through Loader.Close → Auditor.Close) closes w, so never pass
+// os.Stdout/os.Stderr or another shared stream (see docs/SECURITY.md).
 func NewJSONHandler(w io.Writer) *JSONHandler {
 	return &JSONHandler{writer: w}
 }
@@ -88,7 +92,9 @@ func (h *JSONHandler) Log(event Event) error {
 	return nil
 }
 
-// Close implements Handler.
+// Close implements Handler. It closes the writer given to NewJSONHandler
+// (the handler owns it) — pass a dedicated file handle, never a shared
+// stream like os.Stdout.
 //
 // The mutex is held across the close so Close serializes against a concurrent
 // Log. The Auditor's RWMutex already serializes handler.Log against
@@ -373,7 +379,10 @@ type Auditor struct {
 	mu          sync.RWMutex
 	// closed names the Close() state so SetEnabled(true) cannot resurrect a
 	// closed auditor (its handler's resources may already be released).
-	closed bool
+	// closeErr latches the first handler.Close result so repeated Close
+	// calls are idempotent (mu-guarded, like closed).
+	closed   bool
+	closeErr error
 	// failClosed arms GEN-001 fail-closed semantics: handler failures then
 	// latch the first error for TakeFailure instead of being silently
 	// discarded by the caller.
@@ -446,9 +455,11 @@ func NewAuditor(handler Handler, isSensitive IsSensitiveFunc, masker MaskerFunc,
 // the lock without first making every Handler Close-safe.
 func (a *Auditor) logEvent(event *Event, key string) error {
 	event.Timestamp = time.Now()
-	// Compute the sensitive flag from the original key before masking.
-	event.Masked = key != "" && a.safeIsSensitive(key)
-	event.Key = a.maskKey(key)
+	// Compute the sensitive flag from the original key ONCE, before masking,
+	// and share it with maskKey.
+	sensitive := key != "" && a.safeIsSensitive(key)
+	event.Masked = sensitive
+	event.Key = a.maskKey(key, sensitive)
 	err := safeHandlerLog(a.handler, *event)
 	putAuditEvent(event)
 	if err != nil {
@@ -592,9 +603,17 @@ func (a *Auditor) IsEnabled() bool {
 func (a *Auditor) Close() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if a.closed {
+		// Idempotent: a second Close must not re-run handler.Close. For a
+		// JSONHandler over *os.File that previously surfaced a spurious
+		// "file already closed" error (unlike the once-guarded
+		// CloseableChannelHandler, whose second Close returned nil).
+		return a.closeErr
+	}
 	a.enabled.Store(false)
 	a.closed = true
-	return safeHandlerClose(a.handler)
+	a.closeErr = safeHandlerClose(a.handler)
+	return a.closeErr
 }
 
 // SetFailClosed arms or disarms fail-closed auditing. When armed, the
@@ -626,12 +645,15 @@ func (a *Auditor) Failures() int64 {
 	return a.failures.Load()
 }
 
-// maskKey masks a key for audit logging.
-func (a *Auditor) maskKey(key string) string {
+// maskKey masks a key for audit logging. sensitive must come from
+// safeIsSensitive(key) — logEvent already computed it for the Masked flag,
+// and running the pattern scan (or a user callback with side effects) twice
+// per event doubles the audit path's cost for nothing.
+func (a *Auditor) maskKey(key string, sensitive bool) string {
 	if key == "" {
 		return ""
 	}
-	if a.safeIsSensitive(key) {
+	if sensitive {
 		return a.safeMaskSensitive(key, key)
 	}
 	return key

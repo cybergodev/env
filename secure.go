@@ -129,15 +129,15 @@ func (sv *SecureValue) reset(value string) {
 	// Clear existing data for security
 	// This must happen before any early returns to ensure old sensitive data is wiped
 	if sv.data != nil {
-		// Unlock memory before clearing (if it was locked)
+		// SECURITY: wipe BEFORE unlocking — between the unlock syscall and a
+		// later zero-store the still-plaintext page would be swappable again,
+		// the exact window mlock exists to close. Wiping a locked page is
+		// legal (mlock prevents paging, not writes).
+		clear(sv.data[:cap(sv.data)])
 		if sv.locked {
 			internal.UnlockMemory(sv.data)
 			sv.locked = false
 		}
-		// SECURITY: clear the full capacity, not just len — the buffer is
-		// dropped or re-sliced below, and clearing to cap guarantees no byte
-		// of the old value can survive in [len, cap) slack.
-		clear(sv.data[:cap(sv.data)])
 	}
 
 	// Reset lock error state
@@ -255,18 +255,18 @@ func (sv *SecureValue) clearDataLocked() {
 		return
 	}
 
-	// Unlock memory before clearing (if it was locked)
-	if sv.locked {
-		internal.UnlockMemory(sv.data)
-		sv.locked = false
-	}
-
-	// Use volatile-style clearing to prevent compiler optimization
+	// Use volatile-style clearing to prevent compiler optimization. SECURITY:
+	// wipe BEFORE unlocking (see reset's note) — a locked page can be written,
+	// so clearing first never leaves the plaintext swappable.
 	dataPtr := unsafe.Pointer(&full[0])
 	for i := range full {
 		*(*byte)(unsafe.Add(dataPtr, i)) = 0
 	}
 	runtime.KeepAlive(full)
+	if sv.locked {
+		internal.UnlockMemory(sv.data)
+		sv.locked = false
+	}
 	sv.data = nil
 	sv.lockErr = nil
 }
@@ -349,6 +349,11 @@ func (sv *SecureValue) Close() error {
 // Release securely clears the value and returns it to the pool.
 // This is more efficient than Close() for high-frequency operations
 // as it allows the SecureValue to be reused.
+//
+// SECURITY: pooling means a stale pointer held past Release can be handed to
+// a later NewSecureValue and repurposed — such a pointer then observes the
+// OTHER value's plaintext through Reveal/Bytes. When you cannot guarantee no
+// further use of a pointer, use Close, which never repurposes the object.
 //
 // The finalizer is intentionally NOT cleared before pooling — see the
 // FINALIZER INVARIANT on secureValuePool. The object stays closed here, so

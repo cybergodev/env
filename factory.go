@@ -11,7 +11,6 @@ package env
 
 import (
 	"io"
-	"sync"
 	"sync/atomic"
 
 	"github.com/cybergodev/env/internal"
@@ -22,11 +21,10 @@ import (
 // ComponentFactory is safe for concurrent use.
 type ComponentFactory struct {
 	// Store interfaces; concrete type detection via type assertion when needed
-	validator internal.LineKeyValidator
-	auditor   internal.LineAuditLogger
-	expander  internal.LineExpander
+	validator internal.KeyValidator
+	auditor   internal.AuditLogger
+	expander  internal.VariableExpander
 	closed    atomic.Bool
-	mu        sync.Mutex // Protects Close()
 
 	// Cached public-facing adapters (set once during construction)
 	cachedValidator Validator
@@ -56,6 +54,10 @@ func (f *ComponentFactory) Auditor() FullAuditLogger {
 // After calling Close, the factory should not be used.
 // Safe to call multiple times; subsequent calls return nil.
 // This method is safe for concurrent use.
+//
+// The CAS is the whole synchronization: it guarantees single execution of the
+// teardown. There is no Close-vs-use lock — component accessors keep
+// returning the (now-closed) components afterwards.
 func (f *ComponentFactory) Close() error {
 	if f == nil {
 		return nil
@@ -64,9 +66,6 @@ func (f *ComponentFactory) Close() error {
 	if !f.closed.CompareAndSwap(false, true) {
 		return nil // Already closed
 	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	// Try to close if it implements io.Closer
 	if c, ok := f.auditor.(io.Closer); ok {
@@ -89,8 +88,8 @@ func (f *ComponentFactory) Expander() VariableExpander {
 	if f == nil {
 		return nil
 	}
-	// VariableExpander and internal.LineExpander are now the same type
-	// via type aliases, so direct return works
+	// internal.VariableExpander is the canonical internal interface; the
+	// root VariableExpander is an alias of it, so direct return works.
 	return f.expander
 }
 

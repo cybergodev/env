@@ -146,7 +146,7 @@ func TestParseLineBytes(t *testing.T) {
 	}
 }
 
-func TestParseDoubleQuotedBytes(t *testing.T) {
+func TestParseDoubleQuotedBytes_KeepDollarFalse(t *testing.T) {
 	tests := []struct {
 		name     string
 		input    string
@@ -207,7 +207,7 @@ func TestParseDoubleQuotedBytes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := ParseDoubleQuotedBytes([]byte(tt.input))
+			result, err := parseDoubleQuotedBytes([]byte(tt.input), false)
 			if (err != nil) != tt.wantErr {
 				t.Errorf("ParseDoubleQuotedBytes() error = %v, wantErr %v", err, tt.wantErr)
 				return
@@ -443,9 +443,14 @@ func TestParseValueBytes(t *testing.T) {
 		// PIN: a '#' only starts a comment when preceded by a space
 		// (the parser looks for the " #" pair), so an inline '#' survives.
 		{"hash without preceding space stays", "val#ue", "val#ue", false},
-		// PIN: after trimming the leading whitespace, a value that STARTS
-		// with '#' is not a comment either — only " #" pairs are stripped.
-		{"value-leading hash after trim is not a comment", " # comment", "# comment", false},
+		// PIN (bash semantics, AD-002 #10): the comment search runs on the
+		// RAW value, so a '#' preceded by the whitespace gap between '=' and
+		// the value starts a comment — "KEY= # rotate me" stores an empty
+		// value, matching bash/godotenv. The pre-trim search previously
+		// glued the '#' onto the value ("# comment").
+		{"hash after the equals gap starts a comment", " # comment", "", false},
+		{"hash after equals, no gap, stays", "# comment", "# comment", false},
+		{"gap comment with content prefix", "  val  # tail", "val", false},
 		// A closing quote followed by whitespace + '#' is accepted — these
 		// previously failed the whole file (the quoted parsers demanded the
 		// final byte be the quote).
@@ -578,7 +583,7 @@ func TestTryParseYamlValueBytes(t *testing.T) {
 	}
 }
 
-// imSubstExpander is a non-*Expander LineExpander that substitutes $K and
+// imSubstExpander is a non-*Expander VariableExpander that substitutes $K and
 // ${K} references from its map — close enough to *Expander semantics for the
 // shared imExpandAllCases table while still driving the interface fallback
 // path (expandAllUsingInterface). It performs no cycle detection and honors
@@ -606,7 +611,7 @@ type imFailExpander struct {
 func (f *imFailExpander) Expand(string) (string, error) { return "", f.err }
 
 // TestExpandAllUsingInterface runs the shared ExpandAll case table through
-// LineParser.ExpandAll with a non-*Expander LineExpander (the interface
+// LineParser.ExpandAll with a non-*Expander VariableExpander (the interface
 // fallback), then pins the error-propagation branch with a failing expander.
 func TestExpandAllUsingInterface(t *testing.T) {
 	v := NewValidator(ValidatorConfig{MaxKeyLength: 64})
@@ -809,5 +814,29 @@ func TestParseValueBytes_TabComment(t *testing.T) {
 	}
 	if got != "value" {
 		t.Errorf("ParseValueBytes() = %q, want %q", got, "value")
+	}
+}
+
+// BenchmarkParseDoubleQuoted measures double-quoted value parsing with and
+// without escapes. Lives here (not the root benchmark file) because the
+// benchmarked function is package-internal; the root package's exported
+// wrapper this benchmark previously measured was production-dead and was
+// removed with it.
+func BenchmarkParseDoubleQuoted(b *testing.B) {
+	inputs := []struct {
+		name  string
+		input string
+	}{
+		{"no-escape", `"simple value"`},
+		{"with-escape", `"value with \"escapes\" and \n newlines"`},
+	}
+	for _, tt := range inputs {
+		b.Run(tt.name, func(b *testing.B) {
+			input := []byte(tt.input)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_, _ = parseDoubleQuotedBytes(input, false) // benchmark measures the call; result unused
+			}
+		})
 	}
 }

@@ -4,8 +4,8 @@ import "github.com/cybergodev/env/internal"
 
 // DuplicateKeyPolicy controls how duplicate keys within a single source
 // document are resolved, selected per Loader via ParsingConfig.
-// DuplicateKeyPolicy. It is an alias of the internal policy type so values
-// flow between Config and the parsers without conversion.
+// It is an alias of the internal policy type so values flow between Config
+// and the parsers without conversion.
 //
 // Two related behaviors are NOT governed by this policy:
 //
@@ -52,8 +52,9 @@ const (
 	// the same object/mapping (or the same .env file). The returned error
 	// matches ErrDuplicateKey via errors.Is. For JSON data — including
 	// inline JSON inside YAML — duplicates are found by a conservative
-	// structural pre-scan that compares raw key bytes; keys that decode to
-	// the same text but are spelled with different escape sequences are not
-	// detected and fall back to last-wins.
+	// structural pre-scan that compares keys after JSON escape decoding
+	// ("a" and "a" are the same key), with encoding/json's own
+	// acceptance rules as the boundary: spellings its decoder would reject
+	// are outside the scan's scope.
 	DuplicateKeyError = internal.DuplicateKeyError
 )

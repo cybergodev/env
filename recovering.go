@@ -533,25 +533,36 @@ func (w *recoveringFile) Sync() (err error) {
 // ============================================================================
 
 var (
-	_ EnvParser = (*recoveringParser)(nil)
-	_ io.Closer = (*recoveringParser)(nil)
+	_ EnvParser               = (*recoveringParser)(nil)
+	_ io.Closer               = (*recoveringParser)(nil)
+	_ multiDocumentYAMLParser = (*recoveringParser)(nil)
 )
 
 // recoveringParser wraps a parser produced by a registered (custom) parser
 // factory so a panic in its Parse surfaces as a parse error instead of
 // crashing the process — the Parse-time counterpart of invokeParserFactory's
 // construction-time containment. The io.Closer cleanup paths in Close and
-// createParsers probe for Close; the wrapper keeps that working.
+// createParsers probe for Close; the wrapper keeps that working. It always
+// satisfies multiDocumentYAMLParser too: a wrapped multi-document parser is
+// delegated to, and a wrapped parser without the capability reproduces
+// UnmarshalYAMLDocumentsWithConfig's fallback (single-document Parse wrapped
+// in a one-element slice), so wrapping never changes which code path the
+// multi-document API probes into (capability preservation, see the package
+// comment).
 type recoveringParser struct {
 	EnvParser
-	closer io.Closer // non-nil when the wrapped parser implements io.Closer
+	closer   io.Closer               // non-nil when the wrapped parser implements io.Closer
+	parseAll multiDocumentYAMLParser // non-nil when the wrapped parser implements the multi-document surface
 }
 
-// newRecoveringParser wraps p, snapshotting its io.Closer capability.
+// newRecoveringParser wraps p, snapshotting its optional capabilities.
 func newRecoveringParser(p EnvParser) *recoveringParser {
 	w := &recoveringParser{EnvParser: p}
 	if c, ok := p.(io.Closer); ok {
 		w.closer = c
+	}
+	if m, ok := p.(multiDocumentYAMLParser); ok {
+		w.parseAll = m
 	}
 	return w
 }
@@ -564,6 +575,26 @@ func (w *recoveringParser) Parse(r io.Reader, filename string) (vars map[string]
 		}
 	}()
 	return w.EnvParser.Parse(r, filename)
+}
+
+// ParseAll parses a multi-document stream with panic containment. Fallback
+// when the wrapped parser lacks the capability: a single-document Parse
+// returned as a one-document slice — exactly what the failed
+// multiDocumentYAMLParser probe produced before wrapping existed.
+func (w *recoveringParser) ParseAll(r io.Reader, filename string) (docs []map[string]string, err error) {
+	if w.parseAll == nil {
+		vars, perr := w.Parse(r, filename)
+		if perr != nil {
+			return nil, perr
+		}
+		return []map[string]string{vars}, nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			docs, err = nil, panicError("parser ParseAll", r)
+		}
+	}()
+	return w.parseAll.ParseAll(r, filename)
 }
 
 // Close closes the wrapped parser with containment. A parser that does not

@@ -67,6 +67,13 @@ func TestExpanderExpand(t *testing.T) {
 		{name: "empty braces", mode: ModeAll, input: "${}", want: "{}"},
 		{name: "unclosed brace", mode: ModeAll, input: "${VAR", want: "${VAR"},
 		{name: "invalid key in braces", mode: ModeAll, input: "${123BAD}", want: "${123BAD}"},
+		// PIN (key-validation hoist): an invalid key gets ONE rule across all
+		// operators — verbatim reference. The :? branch used to run before
+		// validation and turned these into a hard "required variable" error
+		// (or expanded the value when set).
+		{name: "invalid key with :? unset", mode: ModeAll, input: "${1BAD:?msg}", want: "${1BAD:?msg}"},
+		{name: "invalid key with :? set", mode: ModeAll, vars: map[string]string{"1BAD": "x"}, input: "${1BAD:?msg}", want: "${1BAD:?msg}"},
+		{name: "invalid key with :? and suffix", mode: ModeAll, input: "${1BAD:?msg} tail", want: "${1BAD:?msg} tail"},
 
 		// :- / := default operators.
 		{name: "default used when unset", mode: ModeAll, input: "${UNSET:-default}", want: "default"},
@@ -389,7 +396,7 @@ func TestExpanderConfig(t *testing.T) {
 // imExpandAllCase is one row of the ExpandAll case table shared by the three
 // entry points: Expander.ExpandAllInMap directly, LineParser.ExpandAll with
 // the concrete *Expander, and LineParser.ExpandAll with a non-*Expander
-// LineExpander (the interface fallback).
+// VariableExpander (the interface fallback).
 type imExpandAllCase struct {
 	name     string
 	mode     Mode
@@ -1015,4 +1022,119 @@ func TestExpandAllInMap_LiteralReferencedBackward(t *testing.T) {
 	if got := out["B"]; got != "$A" {
 		t.Errorf("B = %q, want literal %q", got, "$A")
 	}
+}
+
+// TestExpandVariable_EmptyInputTotal pins expandVariable's totality (SEC-003):
+// the len<2 fallback returned s[:1], which would index out of range for an
+// empty s. Every current caller passes len(s) >= 2, so the guard is defensive
+// only — but a defensive branch that can itself panic is worse than none.
+func TestExpandVariable_EmptyInputTotal(t *testing.T) {
+	e := NewExpander(ExpanderConfig{MaxDepth: 5, Lookup: imLookup(nil), Mode: ModeAll})
+	out, consumed, err := e.expandVariable("", 0, nil)
+	if err != nil {
+		t.Fatalf("expandVariable(\"\") error = %v, want nil", err)
+	}
+	if out != "" || consumed != 0 {
+		t.Errorf("expandVariable(\"\") = (%q, %d), want (\"\", 0)", out, consumed)
+	}
+}
+
+// TestExpandCycleThroughDefaultReportsCycleKind pins the expansion-time cycle
+// classification: a loop reachable only through an unset default (A=${B:-$A},
+// B unset) is caught during expansion with Kind = ExpansionCycleKind, so the
+// error renders (and audits) as a cycle rather than "depth limit exceeded
+// (2/0)" — the pre-Kind misdiagnosis class.
+func TestExpandCycleThroughDefaultReportsCycleKind(t *testing.T) {
+	e := NewExpander(ExpanderConfig{
+		MaxDepth: 5,
+		Lookup:   imLookup(nil), // B unset: only the default edge reaches the cycle
+		Mode:     ModeAll,
+	})
+	_, err := e.ExpandAllInMap(map[string]string{"A": "${B:-$A}"}, nil)
+	if err == nil {
+		t.Fatal("ExpandAllInMap(cycle through default) error = nil, want an error")
+	}
+	var expErr *ExpansionError
+	if !errors.As(err, &expErr) {
+		t.Fatalf("err = %v (%T), want *ExpansionError", err, err)
+	}
+	if expErr.Kind != ExpansionCycleKind {
+		t.Errorf("Kind = %v, want ExpansionCycleKind (rendered: %q)", expErr.Kind, err.Error())
+	}
+	if strings.Contains(err.Error(), "(2/0)") || strings.Contains(err.Error(), "depth limit") {
+		t.Errorf("cycle through default rendered as a depth failure: %q", err.Error())
+	}
+}
+
+// TestDetectCycleIgnoresUnbalancedBrace pins that content inside an
+// unbalanced "${" — which the expander emits verbatim — produces no
+// dependency edges and cannot reject the whole file as a cycle.
+func TestDetectCycleIgnoresUnbalancedBrace(t *testing.T) {
+	e := NewExpander(ExpanderConfig{
+		MaxDepth: 5,
+		Lookup:   imLookup(nil),
+		Mode:     ModeAll,
+	})
+	got, err := e.ExpandAllInMap(map[string]string{"A": "${${A}", "B": "$A"}, nil)
+	if err != nil {
+		t.Fatalf("ExpandAllInMap(unbalanced brace) error = %v, want verbatim tolerance", err)
+	}
+	if got["A"] != "${${A}" {
+		t.Errorf("unbalanced value = %q, want verbatim", got["A"])
+	}
+}
+
+// TestExpandSelfDefaultSyntaxParity pins the expansion-LAYER parity between
+// the simple and braced syntaxes for self-referencing defaults, on the
+// standalone Expand path (no DetectCycle pre-pass):
+//
+//	"${C:-$C}" == "${C:-${C}}" == "" for an unset C (bash/POSIX), and
+//	"${B:=x$B}" assigns "x".
+//
+// Before the operator-resolution convergence, the simple form hit the
+// visited-check before its lookup and reported a cycle while the braced form
+// expanded to empty — the two syntaxes answered differently for the same
+// expression.
+//
+// Layering note: at FILE level ExpandAllInMap still rejects self-defaults
+// outright — DetectCycle keeps the self-edge by pinned policy
+// (TestDetectCycle "valid operator still closes a cycle", and the control in
+// TestExpandAllInMap_NoFalseCycleFromSingleColon). That fail-closed choice is
+// deliberate; do not "fix" one layer to match the other.
+func TestExpandSelfDefaultSyntaxParity(t *testing.T) {
+	e := NewExpander(ExpanderConfig{
+		MaxDepth: 5,
+		Lookup:   imLookup(nil),
+		Mode:     ModeAll,
+	})
+
+	got, err := e.Expand("${C:-$C}")
+	if err != nil || got != "" {
+		t.Errorf("Expand(${$C:-$C}) = (%q, %v), want (\"\", nil)", got, err)
+	}
+	got, err = e.Expand("${C:-${C}}")
+	if err != nil || got != "" {
+		t.Errorf("Expand(${$C:-${C}}) = (%q, %v), want (\"\", nil)", got, err)
+	}
+	got, err = e.Expand("${B:=x$B}")
+	if err != nil || got != "x" {
+		t.Errorf("Expand(${B:=x$B}) = (%q, %v), want (\"x\", nil)", got, err)
+	}
+
+	// File level: the same expressions are rejected by policy.
+	for _, value := range []string{"${C:-$C}", "${C:-${C}}", "${B:=x$B}"} {
+		if _, err := e.ExpandAllInMap(map[string]string{keyOf(value): value}, nil); err == nil {
+			t.Errorf("ExpandAllInMap(%q) error = nil, want the pinned self-default cycle rejection", value)
+		}
+	}
+}
+
+// keyOf returns the variable name a self-default expression references.
+func keyOf(value string) string {
+	for _, name := range []string{"C", "B"} {
+		if strings.Contains(value, name) {
+			return name
+		}
+	}
+	return "C"
 }

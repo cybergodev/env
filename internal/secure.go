@@ -149,11 +149,20 @@ func (r *SecureReader) Read(p []byte) (n int, err error) {
 	if r.totalRead >= r.maxSize {
 		if err == nil {
 			var probe [1]byte
-			if pn, _ := r.reader.Read(probe[:]); pn > 0 {
+			pn, perr := r.reader.Read(probe[:])
+			if pn > 0 {
 				r.err = ErrFileTooLarge
 				return n, r.err
 			}
-			err = io.EOF
+			// The probe's own error is a real read failure, not a clean
+			// end-of-stream: surface it instead of synthesizing io.EOF, which
+			// misreported an exactly-maxSize-but-failed stream as fully
+			// consumed.
+			if perr != nil && perr != io.EOF {
+				err = perr
+			} else {
+				err = io.EOF
+			}
 		}
 		// Record terminal state so subsequent Read calls return consistently
 		// instead of being misclassified as oversized by the pre-read check.

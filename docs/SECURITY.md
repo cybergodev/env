@@ -76,8 +76,9 @@ COMSPEC, PATHEXT, SYSTEMROOT, WINDIR
 **Protection scope — what memory locking does NOT cover (GEN-001 disclosure).**
 The lock and zeroing protect only the `SecureValue`'s internal `[]byte`:
 
-- Every read API that returns a Go string — `Reveal` on a SecureValue,
-  `ToMap`, `GetSecure` (which copies through an intermediate string), and
+- Every read API that surfaces values as Go strings — `Reveal` on a
+  SecureValue, `All` (the public snapshot of a loader's values; internally
+  `ToMap`), `GetSecure` (which copies through an intermediate string), and
   `Apply` — produces an immutable string copy that is
   neither locked nor zeroed; it survives until the GC reclaims it, and the
   GC does not erase memory. Minimize reads, and prefer `Bytes()` (a copy
@@ -282,8 +283,10 @@ Observability for lost events:
 
 - `CloseableChannelHandler.DroppedEvents()` counts every event the handler
   discarded (full buffer with no consumer, or sends after `Close()`).
-- `Auditor.Failures()` on the built-in auditor counts every event that never
-  reached its handler.
+- The built-in auditor counts every event that never reached its handler in
+  an internal `Failures` counter. That counter is not exposed through the
+  public API — the fail-closed mode below is the observable surface for
+  lost events.
 
 **Opt-in: fail-closed.** Set `Config.AuditFailClosed` (with `AuditEnabled`)
 to make a lost event fail the operation that emitted it: `LoadFiles`,
@@ -295,8 +298,8 @@ via interface assertion, so the `AuditLogger` interface itself is unchanged).
 With concurrent operations the latched failure is delivered to whichever
 operation checks first — the signaling is best-effort, not exactly-once.
 
-Once an auditor is closed it stays disabled: `SetEnabled(true)` on a closed
-auditor is a no-op (its handler's resources may already be released).
+Once the built-in auditor is closed it stays disabled: re-enabling it is a
+no-op (its handler's resources may already be released).
 
 ---
 

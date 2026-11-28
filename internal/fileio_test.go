@@ -178,10 +178,17 @@ func TestMarshalSorted(t *testing.T) {
 				t.Fatalf("%s(sorted) error = %v", tt.name, err)
 			}
 
-			// Verify order: A_KEY should appear before M_KEY before Z_KEY.
-			aIdx := strings.Index(result, "A_KEY")
-			mIdx := strings.Index(result, "M_KEY")
-			zIdx := strings.Index(result, "Z_KEY")
+			// Verify order: A should appear before M before Z. The YAML
+			// writer nests underscore keys ("A:\n  KEY: a"), so the flat
+			// spellings below only exist in the .env output — for YAML the
+			// top-level container keys carry the order.
+			aKey, mKey, zKey := "A_KEY", "M_KEY", "Z_KEY"
+			if tt.name == "marshalToYAML" {
+				aKey, mKey, zKey = "A:\n", "M:\n", "Z:\n"
+			}
+			aIdx := strings.Index(result, aKey)
+			mIdx := strings.Index(result, mKey)
+			zIdx := strings.Index(result, zKey)
 			if aIdx < 0 || mIdx < 0 || zIdx < 0 {
 				t.Fatalf("output missing expected keys: %q", result)
 			}
@@ -214,6 +221,30 @@ func TestMarshalEnvAs(t *testing.T) {
 		}
 	})
 
+	// SEC-06 value-side gate: control bytes outside the escape vocabulary
+	// cannot survive a re-parse — the writer must reject them at the marshal
+	// site instead of emitting output the loader would refuse.
+	t.Run("dotenv rejects non-representable control byte", func(t *testing.T) {
+		_, err := MarshalEnvAs(map[string]string{"K": "a\x01b"}, FormatEnv, false)
+		var me *MarshalError
+		if !errors.As(err, &me) {
+			t.Fatalf("MarshalEnvAs(control byte) error = %v (%T), want *MarshalError", err, err)
+		}
+		if !strings.Contains(me.Message, "control byte") {
+			t.Errorf("MarshalError.Message = %q, want a control-byte explanation", me.Message)
+		}
+	})
+
+	t.Run("dotenv dollar value stays quoted and round-trips", func(t *testing.T) {
+		out, err := MarshalEnvAs(map[string]string{"K": "pa$ss"}, FormatEnv, false)
+		if err != nil {
+			t.Fatalf("MarshalEnvAs($) error = %v", err)
+		}
+		if !strings.Contains(out, `K="pa\$ss"`) {
+			t.Errorf("output %q does not quote-and-escape the dollar", out)
+		}
+	})
+
 	t.Run("json format", func(t *testing.T) {
 		result, err := MarshalEnvAs(input, FormatJSON, false)
 		if err != nil {
@@ -231,8 +262,8 @@ func TestMarshalEnvAs(t *testing.T) {
 			t.Errorf("MarshalEnvAs() error = %v", err)
 			return
 		}
-		if !strings.Contains(result, "APP_NAME: myapp") {
-			t.Errorf("expected YAML format, got: %s", result)
+		if !strings.Contains(result, "APP:\n  NAME: myapp") {
+			t.Errorf("expected nested YAML structure, got: %s", result)
 		}
 	})
 
@@ -514,7 +545,7 @@ func TestMarshalToYAML(t *testing.T) {
 				"A_KEY": "a",
 			},
 			sorted:   true,
-			contains: []string{"A_KEY: a", "Z_KEY: z"},
+			contains: []string{"A:\n  KEY: a", "Z:\n  KEY: z"},
 		},
 		{
 			name: "value with special chars",
@@ -594,5 +625,138 @@ func TestSetNestedValue_ConflictBranch(t *testing.T) {
 	}
 	if _, ok := m["A"].(map[string]interface{}); ok {
 		t.Error("A became a map, want it to stay a scalar")
+	}
+}
+
+// TestEscapeYAMLValue_YAMLIndicatorStarts pins the writer-side SEC-06 fix:
+// values starting with YAML indicator characters must be quoted. '&'/'*'/'!'
+// are rejected outright by the library's own reader and '|'/'>' followed by
+// EOL scan as block scalars, so an unquoted emit previously produced output
+// that failed to reload (or silently reloaded as an empty value).
+func TestEscapeYAMLValue_YAMLIndicatorStarts(t *testing.T) {
+	for _, in := range []string{"&foo", "*ref", "!!str", "|", ">data", "%config", "@cmd", "`tick", ",lead", "?what", "...", ".env"} {
+		got := escapeYAMLValue(in)
+		if got == in {
+			t.Errorf("escapeYAMLValue(%q) = %q, want it quoted (indicator start)", in, got)
+		}
+		if len(got) < 2 || got[0] != '"' || got[len(got)-1] != '"' {
+			t.Errorf("escapeYAMLValue(%q) = %q, want a double-quoted scalar", in, got)
+		}
+	}
+}
+
+// TestMarshalYAMLRoundTrip_IndicatorStarts pins the SEC-06 round trip end to
+// end: every emitted document must load back to the same map through this
+// library's own YAML reader, including values starting with indicators.
+func TestMarshalYAMLRoundTrip_IndicatorStarts(t *testing.T) {
+	m := map[string]string{
+		"SVC":     "&foo",
+		"ALIAS":   "*ref",
+		"TAG":     "!!str",
+		"BLOCK":   "|",
+		"FOLD":    ">",
+		"DIR":     "%config",
+		"DOCEND":  "...",
+		"DOTFILE": ".env",
+		"QMARK":   "?what",
+		"COMMA":   ",lead",
+		"AT":      "@cmd",
+		"TICK":    "`tick",
+	}
+	out, err := MarshalEnvAs(m, FormatYAML, true)
+	if err != nil {
+		t.Fatalf("MarshalEnvAs(YAML) error = %v", err)
+	}
+	value, err := ParseYAML([]byte(out), 10)
+	if err != nil {
+		t.Fatalf("re-parse error = %v (output:\n%s)", err, out)
+	}
+	flat, err := FlattenYAML(value, defaultFlattenCfg())
+	if err != nil {
+		t.Fatalf("FlattenYAML error = %v", err)
+	}
+	for k, v := range m {
+		if flat[k] != v {
+			t.Errorf("round-trip[%q] = %q, want %q (output:\n%s)", k, flat[k], v, out)
+		}
+	}
+}
+
+// TestMarshalJSON_NonJSONFloatsStayStrings pins the inferJSONType guard:
+// ParseFloat accepts Inf/NaN spellings that json.Marshal rejects, so they
+// must stay strings — previously one exotic value failed the whole marshal.
+func TestMarshalJSON_NonJSONFloatsStayStrings(t *testing.T) {
+	for _, in := range []string{"+Inf", "-Inf", "Inf", "NaN", "nan"} {
+		if v := inferJSONType(in); !isStringKind(v) {
+			t.Errorf("inferJSONType(%q) = %v (%T), want string", in, v, v)
+		}
+	}
+	m := map[string]string{"X": "+Inf", "Y": "NaN"}
+	out, err := MarshalEnvAs(m, FormatJSON, true)
+	if err != nil {
+		t.Fatalf("MarshalEnvAs(JSON) error = %v; Inf/NaN spellings must marshal as strings", err)
+	}
+	back, err := FlattenJSON([]byte(out), defaultJSONCfg())
+	if err != nil {
+		t.Fatalf("FlattenJSON error = %v", err)
+	}
+	if back["X"] != "+Inf" || back["Y"] != "NaN" {
+		t.Errorf("round-trip = (%q, %q), want (+Inf, NaN)", back["X"], back["Y"])
+	}
+}
+
+// isStringKind reports whether v is the interface's string branch.
+func isStringKind(v any) bool {
+	_, ok := v.(string)
+	return ok
+}
+
+// TestInferJSONType_BigIntegerStaysString pins the float64 round-trip guard:
+// integers beyond float64's exact-integer range (±2^53 — nanosecond
+// timestamps) must stay STRINGS, because the JSON reader decodes every
+// number into float64 and would silently rewrite them on reload.
+func TestInferJSONType_BigIntegerStaysString(t *testing.T) {
+	for _, value := range []string{
+		"9007199254740993",    // 2^53+1: float64 rounds to ...992
+		"1730000000123456789", // nanosecond timestamp
+	} {
+		if got := inferJSONType(value); got != value {
+			t.Errorf("inferJSONType(%q) = %v (%T), want the string kept verbatim", value, got, got)
+		}
+	}
+	// In-range integers still type.
+	if got := inferJSONType("12345"); got != int64(12345) {
+		t.Errorf("inferJSONType(\"12345\") = %v (%T), want int64(12345)", got, got)
+	}
+}
+
+// TestMarshalStructuredRejectsControlBytes pins the value-side SEC-06 gate on
+// the JSON and YAML writers: bytes the loader's badCharTable rejects must
+// fail the marshal, not produce output the library refuses to load (and, for
+// YAML, not leak raw control bytes to third-party parsers).
+func TestMarshalStructuredRejectsControlBytes(t *testing.T) {
+	for _, format := range []MarshalFormat{FormatJSON, FormatYAML, FormatEnv} {
+		_, err := MarshalEnvAs(map[string]string{"K": "a\x01b"}, format, false)
+		var me *MarshalError
+		if !errors.As(err, &me) {
+			t.Errorf("format %v: MarshalEnvAs(control byte) error = %v (%T), want *MarshalError", format, err, err)
+			continue
+		}
+		if !strings.Contains(me.Message, "control byte") {
+			t.Errorf("format %v: MarshalError.Message = %q, want a control-byte explanation", format, me.Message)
+		}
+	}
+	// 0x7F (DEL) is in badCharTable and must be rejected by every writer too.
+	for _, format := range []MarshalFormat{FormatJSON, FormatYAML, FormatEnv} {
+		if _, err := MarshalEnvAs(map[string]string{"K": "a\x7Fb"}, format, false); err == nil {
+			t.Errorf("format %v: MarshalEnvAs(0x7F) error = nil, want *MarshalError", format)
+		}
+	}
+	// Tab/newline/CR pass the gate in every format (each writer represents
+	// them losslessly).
+	for _, format := range []MarshalFormat{FormatJSON, FormatYAML, FormatEnv} {
+		if _, err := MarshalEnvAs(map[string]string{"K": "a\tb"}, format, false); err != nil {
+			t.Errorf("format %v: MarshalEnvAs(tab) error = %v, want nil", format, err)
+		}
 	}
 }

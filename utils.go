@@ -3,6 +3,7 @@ package env
 import (
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strconv"
 	"strings"
@@ -122,9 +123,10 @@ func parseFloat64(s string) (float64, error) {
 // Keys are always sorted for consistent output.
 //
 // Round-trip caveats:
-//   - '$' is not escaped. A value containing "$VAR" or "${VAR}" expands when
-//     the output is re-parsed with ExpandVariables enabled (the default).
-//     Disable expansion on the reading side, or avoid Marshal for such values.
+//   - '$' IS escaped (SEC-009): .env output quotes the value and renders
+//     '$' as '\$', so a value containing "$VAR" or "${VAR}" reloads
+//     verbatim — it no longer expands on the way back in, and a secret
+//     such as a token containing '$' survives the round trip.
 //   - When marshaling a struct, fields whose value marshals to an empty
 //     string (empty strings, nil pointers, empty slices) are omitted;
 //     scalar zero values such as 0 and false are kept (see MarshalStruct).
@@ -338,7 +340,10 @@ func UnmarshalMap(data string, format ...FileFormat) (map[string]string, error) 
 // expander / auditor; Prefix filters the parsed keys, with the same rule as
 // file loading) all take effect. The format parameter is optional and
 // defaults to FormatEnv; FormatAuto is detected from the data, like
-// UnmarshalMap.
+// UnmarshalMap. Note the asymmetry with file loading: a parser registered
+// for FormatAuto (RegisterParser) is consulted only by file loading — the
+// string-parse APIs always resolve FormatAuto to a concrete format first,
+// so a registered-FormatAuto parser never sees this path.
 //
 // cfg follows the standard zero-value contract: a fully zero Config means
 // DefaultConfig(); a partially-set Config is rejected with ErrInvalidConfig
@@ -377,7 +382,12 @@ func UnmarshalMapWithConfig(cfg Config, data string, format ...FileFormat) (map[
 	// behavior is identical to loading one file through a Loader built
 	// from cfg.
 	factory := cfg.buildComponentFactoryWithFS(cfg.FileSystem)
-	defer func() { _ = factory.Close() }() // best-effort cleanup of the audit handler
+	if cfg.CustomAuditor == nil {
+		// Factory.Close only tears down the auditor: skip it for a
+		// user-supplied CustomAuditor, which cfg shares with every component
+		// built from it and which outlives this one-shot call.
+		defer func() { _ = factory.Close() }()
+	}
 
 	parsers, err := createParsers(cfg, factory)
 	if err != nil {
@@ -406,14 +416,7 @@ func UnmarshalMapWithConfig(cfg Config, data string, format ...FileFormat) (map[
 	// Apply the prefix filter with the same rule as file loading
 	// (loadFileLocked): uppercase prefix, case-insensitive match.
 	if cfg.Prefix != "" {
-		upperPrefix := internal.ToUpperASCII(cfg.Prefix)
-		filtered := make(map[string]string, len(vars))
-		for key, value := range vars {
-			if internal.HasUpperPrefix(key, upperPrefix) {
-				filtered[key] = value
-			}
-		}
-		vars = filtered
+		vars = filterByPrefix(vars, cfg.Prefix)
 	}
 
 	return vars, nil
@@ -423,6 +426,122 @@ func UnmarshalMapWithConfig(cfg Config, data string, format ...FileFormat) (map[
 func IsMarshalError(err error) bool {
 	var me *MarshalError
 	return errors.As(err, &me)
+}
+
+// multiDocumentYAMLParser is implemented by the built-in YAML parser. The
+// multi-document API probes for it so a parser overridden via
+// ForceRegisterParser keeps working through the single-document fallback in
+// UnmarshalYAMLDocumentsWithConfig.
+type multiDocumentYAMLParser interface {
+	ParseAll(r io.Reader, filename string) ([]map[string]string, error)
+}
+
+// UnmarshalYAMLDocuments parses a multi-document YAML stream and returns one
+// flattened key-value map per document, in document order. Documents are
+// '---'-separated; '...' ends a document, and empty documents (adjacent
+// separators, or nothing before EOF) are skipped, so an empty stream yields
+// no documents.
+//
+// Each document runs the same pipeline as a single-document UnmarshalMap
+// parse with DefaultConfig: flattening, duplicate-key resolution (default:
+// last occurrence wins), flat-key collision rejection, key/value validation,
+// and limits applied per document.
+//
+// This is the counterpart of the file-loading rule that rejects a second
+// document: loading a multi-document FILE stays an error, because
+// environment variables have no document dimension — use this function when
+// a stream legitimately carries several documents.
+//
+// Example:
+//
+//	docs, err := env.UnmarshalYAMLDocuments("a: 1\n---\nb:\n  c: 2\n")
+//	// docs[0] == map["A":"1"], docs[1] == map["B_C":"2"]
+func UnmarshalYAMLDocuments(data string) ([]map[string]string, error) {
+	return UnmarshalYAMLDocumentsWithConfig(DefaultConfig(), data)
+}
+
+// UnmarshalYAMLDocumentsWithConfig parses a multi-document YAML stream under
+// cfg — the config-driven counterpart of UnmarshalYAMLDocuments. Every
+// parsing rule of UnmarshalMapWithConfig applies per document (limits,
+// duplicate-key policy, validation, custom components); the Prefix filter is
+// applied to each document, with the same rule as file loading. FileConfig
+// has no one-shot counterpart and is ignored, like UnmarshalMapWithConfig.
+//
+// cfg follows the standard zero-value contract: a fully zero Config means
+// DefaultConfig(); a partially-set Config is rejected with ErrInvalidConfig
+// — always start from DefaultConfig().
+//
+// If a custom parser was installed for FormatYAML via ForceRegisterParser,
+// its Parse defines the document semantics: the stream is parsed as a single
+// document through that parser (a multi-document stream then surfaces that
+// parser's own error).
+//
+// Example:
+//
+//	cfg := env.DefaultConfig()
+//	cfg.ParsingConfig.DuplicateKeyPolicy = env.DuplicateKeyError
+//	docs, err := env.UnmarshalYAMLDocumentsWithConfig(cfg, yamlData)
+func UnmarshalYAMLDocumentsWithConfig(cfg Config, data string) ([]map[string]string, error) {
+	if cfg.IsZero() {
+		cfg = DefaultConfig()
+	}
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+
+	// Build components and parsers through the same path a Loader uses
+	// (New → buildComponentFactoryWithFS → createParsers), so per-document
+	// parsing behavior is identical to loading one file through a Loader
+	// built from cfg.
+	factory := cfg.buildComponentFactoryWithFS(cfg.FileSystem)
+	if cfg.CustomAuditor == nil {
+		// Factory.Close only tears down the auditor: skip it for a
+		// user-supplied CustomAuditor, which cfg shares with every component
+		// built from it and which outlives this one-shot call.
+		defer func() { _ = factory.Close() }()
+	}
+
+	parsers, err := createParsers(cfg, factory)
+	if err != nil {
+		return nil, err
+	}
+	defer closeParsers(parsers)
+
+	p, ok := parsers[FormatYAML]
+	if !ok || p == nil {
+		return nil, fmt.Errorf("no parser available for format %v", FormatYAML)
+	}
+
+	var docs []map[string]string
+	if mp, isBuiltin := p.(multiDocumentYAMLParser); isBuiltin {
+		docs, err = mp.ParseAll(strings.NewReader(data), "")
+	} else {
+		// DEFENSIVE, currently unreachable: createParsers always produces a
+		// ParseAll-capable parser — the built-in *yamlParser implements the
+		// interface, and the slow path wraps every parser in
+		// recoveringParser, which always satisfies it (its own ParseAll
+		// reproduces this single-document fallback). Kept as a guard against
+		// future factory changes; if it ever runs, the override's Parse
+		// defines the document semantics, so the stream yields one document.
+		var m map[string]string
+		m, err = p.Parse(strings.NewReader(data), "")
+		if err == nil {
+			docs = []map[string]string{m}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// Apply the prefix filter per document with the same rule as file
+	// loading (loadFileLocked): uppercase prefix, case-insensitive match.
+	if cfg.Prefix != "" {
+		for i, doc := range docs {
+			docs[i] = filterByPrefix(doc, cfg.Prefix)
+		}
+	}
+
+	return docs, nil
 }
 
 // ============================================================================
@@ -672,6 +791,17 @@ func parseCommaSeparated[T sliceElement](value string, defaultValue ...[]T) []T 
 		result = append(result, parsed)
 	}
 
+	// A value whose every element trimmed to empty ("   " — one all-gap
+	// part) is the same "no data" as the empty string: return the default
+	// instead of an empty non-nil slice, so the two spellings do not get
+	// different defaults from GetSlice.
+	if len(result) == 0 {
+		if len(defaultValue) > 0 {
+			return defaultValue[0]
+		}
+		return nil
+	}
+
 	return result
 }
 
@@ -679,9 +809,9 @@ func parseCommaSeparated[T sliceElement](value string, defaultValue ...[]T) []T 
 // Process-wide Utilities
 // ============================================================================
 
-// ClearInternCache releases the memory held by the .env key-interning cache.
-// Parsing .env content interns key strings in a bounded process-wide cache
-// (see internal.InternKeyBytes); long-running applications that parse in
+// ClearInternCache releases the memory held by the key-interning cache.
+// Parsing .env and YAML content interns key strings in a bounded process-wide
+// cache (see internal.InternKeyBytes); long-running applications that parse in
 // bursts can call this between bursts to drop the retained keys.
 //
 // Like the other process-wide knobs (see the package documentation), it is

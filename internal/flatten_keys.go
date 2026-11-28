@@ -75,6 +75,18 @@ type decodedFlattenOpts struct {
 // setFlatYAMLValue), mkErr (the format's depth-limit error) and mkUnsupported
 // (the format's terminal-type error, unreachable through json.Unmarshal).
 //
+// formatFloatLeaf renders a NumberAsString float leaf: whole numbers as
+// integers, everything else via FormatFloat('f', -1). Shared by this file's
+// float64 arm and the YAML scalar converter (convertYAMLScalar) so the two
+// formats cannot drift — keeping the render rules in one place is the reason
+// this shared walker exists.
+func formatFloatLeaf(num float64) string {
+	if num == float64(int64(num)) {
+		return strconv.FormatInt(int64(num), 10)
+	}
+	return strconv.FormatFloat(num, 'f', -1, 64)
+}
+
 // prefix is "" only for the standalone path's root document value; an empty
 // prefix is not a storable key, so root-level scalars and an empty root
 // container are skipped. Empty containers under a real key store "" (a key
@@ -111,11 +123,7 @@ func flattenDecoded(value interface{}, prefix string, opts decodedFlattenOpts, r
 			return nil
 		}
 		if opts.numberAsString {
-			// Format as integer if it's a whole number
-			if v == float64(int64(v)) {
-				return store(result, prefix, strconv.FormatInt(int64(v), 10))
-			}
-			return store(result, prefix, strconv.FormatFloat(v, 'f', -1, 64))
+			return store(result, prefix, formatFloatLeaf(v))
 		}
 		return store(result, prefix, fmt.Sprintf("%v", v))
 

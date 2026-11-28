@@ -39,10 +39,16 @@ var globalParserRegistry = &parserRegistry{
 // afterwards. A Loader snapshots the registry at construction, so register
 // parsers during program initialization, before creating Loaders.
 //
+// Registration is IRREVOCABLE — there is no unregister API, and the first
+// registration permanently switches every later Loader construction to the
+// (slower) registry-snapshot path. Treat it as strictly init-time wiring.
+//
 // Example:
 //
-//	err := env.RegisterParser(env.FormatEnv, func(cfg env.Config, factory *env.ComponentFactory) (env.EnvParser, error) {
-//	    return &MyCustomParser{validator: factory.Validator()}, nil
+//	// Built-in formats are rejected; register a custom FileFormat value.
+//	const formatToml env.FileFormat = 100
+//	err := env.RegisterParser(formatToml, func(cfg env.Config, factory *env.ComponentFactory) (env.EnvParser, error) {
+//	    return &MyTOMLParser{validator: factory.Validator()}, nil
 //	})
 func RegisterParser(format FileFormat, factory ParserFactory) error {
 	globalParserRegistry.mu.Lock()
@@ -157,6 +163,11 @@ func createParsers(cfg Config, factory *ComponentFactory) (map[FileFormat]EnvPar
 	for format, parserFactory := range snapshot {
 		parser, err := invokeParserFactory(format, parserFactory, cfg, factory)
 		if err != nil {
+			// A factory may return a non-nil parser alongside an error; close
+			// it so its resources are not dropped on the error path.
+			if closer, ok := parser.(io.Closer); ok {
+				_ = closer.Close()
+			}
 			// Clean up already created parsers to prevent resource leak
 			// Use type assertion since EnvParser interface doesn't include Close
 			for _, p := range parsers {

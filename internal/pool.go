@@ -37,11 +37,12 @@ func GetBuilder() *strings.Builder {
 // SCOPE NOTE: strings.Builder.Reset() drops the internal buffer entirely
 // (buf = nil), so this pool recycles only the small builder struct header —
 // each GetBuilder/Write cycle still allocates a fresh byte buffer on first
-// write. That is the minimum allocation profile anyway for callers that
-// return builder.String() (zero-copy into a fresh buffer, no hazard when the
-// builder is reused); pooling a reusable buffer instead (e.g. bytes.Buffer)
-// would not reduce the total: String() must copy out, and retained pooled
-// buffers would hold stale contents.
+// write. Reset is also THE safety mechanism: String() shares the builder's
+// buffer (zero copy), so writing to a reused builder would mutate strings
+// already handed out — a pooled builder never carries a buffer, so that
+// hazard cannot arise. Pooling a reusable buffer instead (e.g. bytes.Buffer)
+// would couple reuse to copying out; this pool trades a copy-free contract
+// for a per-use buffer allocation.
 //
 // SECURITY LIMITATION: strings.Builder does not expose its internal buffer,
 // so we cannot directly clear the contents before pooling. However, Reset()
@@ -88,20 +89,52 @@ func GetByteSlice() *[]byte {
 // PutByteSlice returns a byte slice to the pool.
 // Slices with capacity exceeding MaxPooledByteSliceSize are discarded.
 //
-// SECURITY NOTE: This function clears the slice contents before pooling
-// to prevent sensitive data from persisting in pooled buffers. This is
-// important because byte slices may contain parsed environment variable values.
-// The capacity check is performed after clearing to prevent memory bloat.
+// SECURITY NOTE: The contents are cleared BEFORE the pooling decision so the
+// zeroing happens even when the buffer is discarded — callers can rely on it
+// either way, and byte slices may contain parsed environment values. The
+// capacity check only decides whether the (now-clean) buffer is reused.
 func PutByteSlice(buf *[]byte) {
 	if buf == nil {
 		return
 	}
-	// SECURITY: Clear the slice contents before pooling to prevent sensitive data leakage
-	// This is important for environment variable values which may contain secrets
-	clear(*buf)
+	// SECURITY: Clear the slice contents before pooling to prevent sensitive
+	// data leakage — the full capacity, not just len, so bytes in [len, cap)
+	// cannot retain an earlier value a future caller shrank away. This is
+	// important for environment variable values which may contain secrets.
+	clear((*buf)[:cap(*buf)])
 	// Don't pool very large slices
 	if cap(*buf) <= MaxPooledByteSliceSize {
 		byteSlicePool.Put(buf)
+	}
+}
+
+// ============================================================================
+// Shared pooled-map plumbing (generic)
+// ============================================================================
+
+// pooledMapGet returns a map[string]V from p, falling back to a fresh
+// capacity-sized map if the pool yields an unexpected type.
+func pooledMapGet[V any](p *sync.Pool, capacity int) map[string]V {
+	if m, ok := p.Get().(map[string]V); ok {
+		return m
+	}
+	return make(map[string]V, capacity)
+}
+
+// pooledMapPut returns m to p after a full clear, gated by the ORIGINAL
+// size (captured before clear(), which zeroes len); <= keeps maps at exactly
+// maxSize. Oversized maps are discarded but STILL CLEARED — callers can rely
+// on the zeroing regardless of the pooling decision (pinned by
+// TestKeysToUpperMapPool). clear() (Go 1.21+) guarantees no stale entries —
+// including resolved secrets — survive into the next use.
+func pooledMapPut[V any](p *sync.Pool, m map[string]V, maxSize int) {
+	if m == nil {
+		return
+	}
+	size := len(m)
+	clear(m)
+	if size <= maxSize {
+		p.Put(m)
 	}
 }
 
@@ -118,35 +151,12 @@ var keysToUpperPool = sync.Pool{
 }
 
 // getKeysToUpperMap retrieves a map from the pool.
-// Returns a fallback map if the pool returns an unexpected type.
 func getKeysToUpperMap() map[string]bool {
-	m, ok := keysToUpperPool.Get().(map[string]bool)
-	if !ok {
-		// Fallback: create new map if pool returns unexpected type
-		return make(map[string]bool, 64)
-	}
-	return m
+	return pooledMapGet[bool](&keysToUpperPool, 64)
 }
 
-// putKeysToUpperMap returns a map to the pool after clearing it.
-// Maps with more entries than MaxPooledMapSize are discarded to prevent memory bloat.
-//
-// SECURITY NOTE: Size is checked BEFORE clearing because clear() sets len to 0.
-// We preserve the original size to make the pooling decision.
+// putKeysToUpperMap returns a map to the pool after clearing it (size-gated;
+// see pooledMapPut).
 func putKeysToUpperMap(m map[string]bool) {
-	if m == nil {
-		return
-	}
-	// Check size before clearing - after clear() len(m) will be 0
-	size := len(m)
-
-	// SECURITY: Use clear() builtin (Go 1.21+) for guaranteed complete clearing.
-	// This is O(1) and prevents partial clears that could leave stale entries.
-	clear(m)
-
-	// Don't pool very large maps (check original size before clearing)
-	// Use <= to include maps at exactly MaxPooledMapSize
-	if size <= MaxPooledMapSize {
-		keysToUpperPool.Put(m)
-	}
+	pooledMapPut(&keysToUpperPool, m, MaxPooledMapSize)
 }

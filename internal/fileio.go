@@ -5,6 +5,7 @@ package internal
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,7 +47,9 @@ func MarshalEnv(m map[string]string, sorted bool) (string, error) {
 		// Write directly to buffer to avoid intermediate allocations
 		buf.WriteString(key)
 		buf.WriteByte('=')
-		escapeValueToBuilder(buf, value)
+		if err := escapeValueToBuilder(buf, value); err != nil {
+			return "", err
+		}
 		buf.WriteByte('\n')
 	}
 
@@ -54,11 +57,12 @@ func MarshalEnv(m map[string]string, sorted bool) (string, error) {
 }
 
 // needsEscapeEstimate quickly checks if a value likely needs escaping.
-// This is used for capacity estimation only.
+// This is used for capacity estimation only. '$' counts because the SEC-009
+// guard quotes any value containing it and escapes the dollar as two bytes.
 func needsEscapeEstimate(value string) bool {
 	for i := 0; i < len(value); i++ {
 		c := value[i]
-		if c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '"' || c == '\'' || c == '#' || c == '\\' {
+		if c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '"' || c == '\'' || c == '#' || c == '\\' || c == '$' {
 			return true
 		}
 	}
@@ -78,7 +82,12 @@ func coercesOnYamlReload(value string) bool {
 // escapeValueToBuilder writes an escaped value directly to a strings.Builder.
 // This avoids intermediate string allocations by combining the quoting check
 // and escape counting into a single pass.
-func escapeValueToBuilder(buf *strings.Builder, value string) {
+//
+// SEC-06 (value side of the pre-emit gate): control characters outside the
+// escape vocabulary (\n \r \t) cannot survive a re-parse — they are rejected
+// here instead of being emitted raw into output the loader would refuse,
+// mirroring validateEnvKeyForMarshal on the key side.
+func escapeValueToBuilder(buf *strings.Builder, value string) error {
 	// Single pass to check for quoting needs and count escapes
 	needsQuoting := false
 	escapeCount := 0
@@ -97,6 +106,17 @@ func escapeValueToBuilder(buf *strings.Builder, value string) {
 		case '\\':
 			// Backslash doesn't trigger quoting, but needs escape if quoting
 			escapeCount++
+		case '$':
+			// Emitted as \$ when quoted — two bytes, same as the other escapes
+			needsQuoting = true
+			escapeCount++
+		default:
+			if (c < 0x20 && c != '\n' && c != '\r' && c != '\t') || c == 0x7F {
+				return &MarshalError{
+					Field:   "value",
+					Message: fmt.Sprintf("value contains control byte 0x%02X that cannot be represented in .env output", c),
+				}
+			}
 		}
 	}
 
@@ -109,23 +129,13 @@ func escapeValueToBuilder(buf *strings.Builder, value string) {
 		needsQuoting = true
 	}
 
-	// SECURITY (SEC-009, CWE-150/74): a value that contains a '$' reference
-	// ($VAR or ${VAR}) would be re-expanded by the loader on a Marshal→Load
-	// round trip (ExpandVariables defaults on), silently rewriting the value.
-	// Such values are quoted so the escaping below can emit the dollar as a
-	// literal — the .env double-quoted grammar carries "\$" through to a
-	// literal dollar after expansion (see parseDoubleQuotedBytes).
-	if strings.IndexByte(value, '$') != -1 {
-		needsQuoting = true
-	}
-
 	if !needsQuoting {
 		if value == "" {
 			buf.WriteString(`""`)
 		} else {
 			buf.WriteString(value)
 		}
-		return
+		return nil
 	}
 
 	// Pre-allocate space
@@ -147,10 +157,12 @@ func escapeValueToBuilder(buf *strings.Builder, value string) {
 			buf.WriteString("\\\"")
 		case '\\':
 			buf.WriteString("\\\\")
-		// SECURITY (SEC-009): an escaped dollar ("\$") is preserved by the
-		// double-quoted parser as "$$" for the later expansion pass, which
-		// folds it back to one literal dollar — the exact round-trip the
-		// quoting above exists to guarantee.
+		// SECURITY (SEC-009, CWE-150/74): an escaped dollar ("\$") is
+		// preserved by the double-quoted parser as "$$" for the later
+		// expansion pass, which folds it back to one literal dollar — a
+		// value containing "$VAR" is quoted (case above) so the reference
+		// survives a Marshal→Load round trip literally instead of being
+		// re-expanded (see parseDoubleQuotedBytes).
 		case '$':
 			buf.WriteString(`\$`)
 		default:
@@ -159,6 +171,7 @@ func escapeValueToBuilder(buf *strings.Builder, value string) {
 	}
 
 	buf.WriteByte('"')
+	return nil
 }
 
 // validateEnvKeyForMarshal reports whether key can be represented verbatim
@@ -294,10 +307,13 @@ func marshalToJSON(m map[string]string, sorted bool) ([]byte, error) {
 		return []byte("{}"), nil
 	}
 
-	// SECURITY (SEC-06): reject keys that cannot survive a re-parse before
-	// emitting anything, mirroring the .env and YAML writers.
-	for k := range m {
+	// SECURITY (SEC-06): reject keys and values that cannot survive a
+	// re-parse before emitting anything, mirroring the .env and YAML writers.
+	for k, v := range m {
 		if err := validateJSONKeyForMarshal(k); err != nil {
+			return nil, err
+		}
+		if err := validateValueForMarshal(v); err != nil {
 			return nil, err
 		}
 	}
@@ -329,16 +345,31 @@ func marshalToJSON(m map[string]string, sorted bool) ([]byte, error) {
 	return data, nil
 }
 
-// setNestedValue sets a value in a nested map structure based on
-// underscore-separated keys. Sorted input (the public Marshal paths always
-// sort) processes a scalar prefix key before the longer keys that would nest
-// under it, so conflicts resolve to the flat fallback deterministically. For
-// unsorted input the function is hardened in BOTH conflict directions: a
-// scalar arriving where a nested map already sits (and a longer key nesting
-// through an existing scalar) stores the incoming entry under its full flat
-// key at the top level instead of overwriting the other entry's data.
-func setNestedValue(m map[string]interface{}, key, value string) {
+// nestFlatKey stores key/value in the tree by splitting on underscores, the
+// exact inverse of the flatteners' buildFlatKey. Shared by the JSON and YAML
+// writers so their nesting/conflict policy cannot drift (the drift shipped
+// once as the JSON writer's missing empty-segment guard); only the leaf
+// conversion differs, injected via leaf. Any unrepresentable shape — an empty
+// segment (leading/trailing/double underscore), a scalar blocking the path,
+// or a nested map already occupying the leaf — keeps the FULL flat key at the
+// top level so the emitted file round-trips through the reader. Sorted input
+// (the public Marshal paths always sort) processes a scalar prefix key before
+// the longer keys that would nest under it, so the fallback is deterministic.
+// UNSORTED CAVEAT: both conflict directions are hardened only for
+// multi-segment keys, where the flat fallback lands in a different map entry
+// than the occupied slot. A SINGLE-segment key ("A") arriving after a longer
+// key nested through it ("A_B") occupies the same map entry, so the incoming
+// scalar replaces the subtree — no per-call fallback can represent both
+// values. Unreachable through the sorted production writers.
+func nestFlatKey(m map[string]interface{}, key, value string, leaf func(string) interface{}) {
 	parts := strings.Split(key, "_")
+	for _, part := range parts {
+		if part == "" {
+			m[key] = leaf(value)
+			return
+		}
+	}
+
 	current := m
 
 	for i := 0; i < len(parts)-1; i++ {
@@ -349,22 +380,23 @@ func setNestedValue(m map[string]interface{}, key, value string) {
 		if next, ok := current[part].(map[string]interface{}); ok {
 			current = next
 		} else {
-			// A scalar already occupies this path component — keep it and
-			// store the incoming entry under its full flat key.
-			m[key] = inferJSONType(value)
+			m[key] = leaf(value)
 			return
 		}
 	}
 
 	lastKey := parts[len(parts)-1]
 	if _, isMap := current[lastKey].(map[string]interface{}); isMap {
-		// A nested map (from a longer sibling key processed earlier) already
-		// sits here — keep its subtree and store the incoming entry under
-		// its full flat key at the top level.
-		m[key] = inferJSONType(value)
+		m[key] = leaf(value)
 		return
 	}
-	current[lastKey] = inferJSONType(value)
+	current[lastKey] = leaf(value)
+}
+
+// setNestedValue nests for the JSON writer: leaf values go through
+// inferJSONType (round-trip-safe number/bool typing).
+func setNestedValue(m map[string]interface{}, key, value string) {
+	nestFlatKey(m, key, value, inferJSONType)
 }
 
 // inferJSONType converts a string to a typed JSON value only when the
@@ -375,6 +407,26 @@ func setNestedValue(m map[string]interface{}, key, value string) {
 // scalars for the same reason. "true"/"false" re-render identically and stay
 // typed. "null" is NOT converted: JSON null reloads as "" (NullAsEmpty), so
 // typing it would silently rewrite the value.
+// validateValueForMarshal rejects values containing bytes the loader's own
+// baseline (badCharTable) rejects in every format — the value-side SEC-06
+// gate shared by the JSON and YAML writers (.env enforces the same set inline
+// in escapeValueToBuilder). One Marshal input therefore cannot pass one
+// format and produce output the library then refuses to load: JSON can
+// ENCODE \u0001, but the loader still rejects it post-decode, so the writer
+// fails the marshal instead. \t \n \r pass — each writer represents them
+// losslessly (escapes, literal blocks).
+func validateValueForMarshal(value string) error {
+	for i := 0; i < len(value); i++ {
+		if c := value[i]; badCharTable[c] != 0 {
+			return &MarshalError{
+				Field:   "value",
+				Message: fmt.Sprintf("value contains control byte 0x%02X that cannot round-trip through marshal output", c),
+			}
+		}
+	}
+	return nil
+}
+
 func inferJSONType(value string) interface{} {
 	// Empty string
 	if value == "" {
@@ -389,9 +441,16 @@ func inferJSONType(value string) interface{} {
 		return false
 	}
 
-	// Integer — only the canonical spelling
+	// Integer — only the canonical spelling, AND only when the JSON reader's
+	// float64 decode (json.Unmarshal into interface{}) re-renders the SAME
+	// value: beyond float64's exact-integer range (±2^53, e.g. nanosecond
+	// timestamps) the Marshal→Load cycle silently mutates the value, so such
+	// spellings stay strings.
 	if i, err := strconv.ParseInt(value, 10, 64); err == nil && strconv.FormatInt(i, 10) == value {
-		return i
+		if f := float64(i); float64(int64(f)) == f && strconv.FormatInt(int64(f), 10) == value {
+			return i
+		}
+		return value
 	}
 
 	// Float — only the canonical spelling, checked against the LOADER's
@@ -399,6 +458,12 @@ func inferJSONType(value string) interface{} {
 	// "-0" must stay a string even though FormatFloat renders it verbatim
 	// (it would reload as "0").
 	if f, err := strconv.ParseFloat(value, 64); err == nil {
+		// ParseFloat accepts Inf/NaN spellings that json.Marshal rejects;
+		// keep them as strings so one exotic value cannot fail the whole
+		// marshal (same guard as plainToJSON).
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return value
+		}
 		if f == float64(int64(f)) {
 			if strconv.FormatInt(int64(f), 10) == value {
 				return f
@@ -413,16 +478,25 @@ func inferJSONType(value string) interface{} {
 }
 
 // marshalToYAML converts a map to YAML format.
-// Outputs a simple YAML document with key-value pairs.
+// Flat underscore keys are re-nested into a hierarchical document (mirroring
+// the JSON writer), and multi-line values are emitted as literal blocks (|).
+// Keys whose underscore split contains an empty segment (leading/trailing/
+// double underscores) cannot nest safely — YAML forbids the empty mapping
+// keys they would produce — so they stay flat at the top level; nesting
+// conflicts fall back the same way. Both fallbacks preserve the SEC-06
+// round-trip guarantee: every emitted document loads back to the same map.
 func marshalToYAML(m map[string]string, sorted bool) (string, error) {
 	if len(m) == 0 {
 		return "", nil
 	}
 
-	// SECURITY (SEC-06): reject keys that cannot survive a re-parse before
-	// emitting anything.
-	for k := range m {
+	// SECURITY (SEC-06): reject keys and values that cannot survive a
+	// re-parse before emitting anything.
+	for k, v := range m {
 		if err := validateYAMLKeyForMarshal(k); err != nil {
+			return "", err
+		}
+		if err := validateValueForMarshal(v); err != nil {
 			return "", err
 		}
 	}
@@ -435,18 +509,142 @@ func marshalToYAML(m map[string]string, sorted bool) (string, error) {
 		sort.Strings(keys)
 	}
 
-	buf := GetBuilder()
-	defer PutBuilder(buf)
-
+	tree := make(map[string]interface{}, len(m))
 	for _, key := range keys {
-		value := m[key]
-		buf.WriteString(key)
-		buf.WriteString(": ")
-		buf.WriteString(escapeYAMLValue(value))
-		buf.WriteByte('\n')
+		setNestedYAMLValue(tree, key, m[key])
 	}
 
+	buf := GetBuilder()
+	defer PutBuilder(buf)
+	writeYAMLNode(buf, tree, 0)
 	return buf.String(), nil
+}
+
+// setNestedYAMLValue nests for the YAML writer: leaf values stay strings
+// (YAML types them on read).
+func setNestedYAMLValue(m map[string]interface{}, key, value string) {
+	nestFlatKey(m, key, value, func(s string) interface{} { return s })
+}
+
+// writeYAMLNode emits one tree level with keys sorted for deterministic
+// output. Scalar leaves end their line via writeYAMLScalar (which may open a
+// literal block); map leaves recurse one indentation level deeper.
+func writeYAMLNode(buf *strings.Builder, node map[string]interface{}, indent int) {
+	keys := make([]string, 0, len(node))
+	for k := range node {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	pad := strings.Repeat("  ", indent)
+	for _, k := range keys {
+		switch v := node[k].(type) {
+		case map[string]interface{}:
+			buf.WriteString(pad)
+			buf.WriteString(k)
+			buf.WriteString(":\n")
+			writeYAMLNode(buf, v, indent+1)
+		case string:
+			buf.WriteString(pad)
+			buf.WriteString(k)
+			buf.WriteString(": ")
+			writeYAMLScalar(buf, v, indent+1)
+			buf.WriteByte('\n')
+		}
+	}
+}
+
+// writeYAMLScalar writes v after "KEY: " on the current line. A multi-line
+// value that qualifies becomes a literal block (|, |- or |+): the header ends
+// the header line and each content line follows on its own indented line.
+// Everything else goes through escapeYAMLValue's quoting rules.
+func writeYAMLScalar(buf *strings.Builder, v string, indent int) {
+	if header, lines, ok := yamlLiteralBlock(v, indent); ok {
+		buf.WriteString(header)
+		for _, line := range lines {
+			buf.WriteByte('\n')
+			buf.WriteString(line)
+		}
+		return
+	}
+	buf.WriteString(escapeYAMLValue(v))
+}
+
+// yamlLiteralBlock renders v as a literal block scalar for emission at the
+// given content indentation. It returns ok=false when the value does not
+// qualify — no newline, a carriage return (block content normalizes CRLF
+// semantics), a whitespace-only content line (the reader classifies those as
+// blank lines, which would lose the spaces), or nothing left after chomping
+// (pure-newline values) — and the caller keeps the quoted form, which
+// round-trips unconditionally.
+//
+// Chomping mirrors the reader: a single trailing newline uses the default
+// clip (the reload adds it back), two or more use keep (+), none use strip
+// (-).
+func yamlLiteralBlock(v string, indent int) (header string, lines []string, ok bool) {
+	if !strings.Contains(v, "\n") || strings.ContainsRune(v, '\r') {
+		return "", nil, false
+	}
+
+	text := v
+	chomp := ""
+	trailingBlanks := 0
+	switch {
+	case strings.HasSuffix(text, "\n\n"):
+		// Keep (+): the reader reloads one trailing newline per blank line
+		// plus a final one, so every stripped newline beyond the first must
+		// be materialized as an empty content line.
+		chomp = "+"
+		stripped := len(text) - len(strings.TrimRight(text, "\n"))
+		text = strings.TrimRight(text, "\n")
+		trailingBlanks = stripped - 1
+	case strings.HasSuffix(text, "\n"):
+		text = text[:len(text)-1] // clip (default): the reload adds it back
+	default:
+		chomp = "-"
+	}
+	if text == "" {
+		return "", nil, false // pure newlines: no content lines to carry them
+	}
+
+	for _, line := range strings.Split(text, "\n") {
+		// A whitespace-only content line reloads as a blank line and would
+		// lose its spaces; only truly empty lines (interior blank lines)
+		// survive the round trip.
+		if line != "" && strings.Trim(line, " \t") == "" {
+			return "", nil, false
+		}
+	}
+
+	pad := strings.Repeat("  ", indent)
+	leadingWS := false
+	raw := strings.Split(text, "\n")
+	for _, line := range raw {
+		if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+			leadingWS = true
+			break
+		}
+	}
+	lines = make([]string, 0, len(raw)+trailingBlanks)
+	for _, line := range raw {
+		lines = append(lines, pad+line)
+	}
+	for i := 0; i < trailingBlanks; i++ {
+		// Written as indentation-only lines: the reader classifies them as
+		// blank lines and keep (+) re-materializes their newlines.
+		lines = append(lines, pad)
+	}
+	// A content line with leading whitespace would inflate the reader's
+	// auto-detected block indent (taken from the first content line) and eat
+	// the line's own leading spaces. The explicit indentation indicator pins
+	// the block indent to the writer's uniform two-space step, which the
+	// reader resolves relative to the parent key's column.
+	digit := ""
+	if leadingWS {
+		digit = "2"
+	}
+	header = "|" + chomp + digit
+	return header, lines, true
 }
 
 // escapeYAMLValue escapes a value for YAML format.
@@ -475,10 +673,20 @@ func escapeYAMLValue(value string) string {
 
 	// Also quote if it starts or ends with special characters. Leading/trailing
 	// whitespace is stripped from plain-style scalars, so quoting is required
-	// for the value to survive a round trip.
+	// for the value to survive a round trip. The leading set must cover every
+	// YAML indicator character: '&'/'*'/'!' are rejected outright by this
+	// library's own reader, '|'/'>' followed by EOL scan as block scalars
+	// ("A: |" reloads as an empty value), and '.'/'...' lexes as the document-
+	// end marker ("A: ..." silently reloads as "") — an unquoted emit
+	// previously broke the SEC-06 round-trip guarantee on the writer's own
+	// output. '%'/'@'/'`'/','/'?' round-trip here but are indicators for
+	// third-party parsers.
 	last := len(value) - 1
-	if value[0] == ' ' || value[0] == '\t' || value[0] == '-' || value[0] == '*' ||
-		value[last] == ' ' || value[last] == '\t' {
+	switch value[0] {
+	case ' ', '\t', '-', '*', '&', '!', '|', '>', '%', '@', '`', ',', '?', '.':
+		needsQuoting = true
+	}
+	if value[last] == ' ' || value[last] == '\t' {
 		needsQuoting = true
 	}
 

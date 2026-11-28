@@ -461,7 +461,14 @@ func (l *Loader) loadFilesInternal(filenames []string, cleanupOnErr bool) error 
 		}
 	}
 
-	return l.auditCheckFailClosed()
+	// Same cleanup contract as the load/apply errors above: without it, New
+	// drops the just-built loader unclosed when this check fails, leaking the
+	// audit handler's resources and any closable parsers (LoadFiles passes
+	// cleanupOnErr=false and is unaffected).
+	if err := l.auditCheckFailClosed(); err != nil {
+		return l.cleanupOnError(err, cleanupOnErr)
+	}
+	return nil
 }
 
 // auditCheckFailClosed surfaces a latched audit failure when the loader is
@@ -511,7 +518,10 @@ func (l *Loader) loadFileLocked(filename string) error {
 		start = time.Now()
 	}
 
-	// SECURITY: Validate file path to prevent path traversal attacks
+	// SECURITY: Validate file path to prevent path traversal attacks.
+	// Check-then-use caveat: the Open below re-follows the path string, so a
+	// symlink swapped in after validation escapes this check (see
+	// PathValidator.Validate's RESIDUAL RACE note) — documented, not closed.
 	if err := validateFilePathForFS(filename, l.fs); err != nil {
 		_ = l.factory.Auditor().LogError(internal.ActionSecurity, "", "path validation failed: "+err.Error())
 		return err

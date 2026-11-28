@@ -25,10 +25,10 @@ type LineParserConfig struct {
 // LineParser handles parsing of individual lines.
 type LineParser struct {
 	config         LineParserConfig
-	keyValidator   LineKeyValidator
-	valueValidator LineValueValidator
-	auditor        LineAuditLogger
-	expander       LineExpander
+	keyValidator   KeyValidator
+	valueValidator ValueValidator
+	auditor        AuditLogger
+	expander       VariableExpander
 }
 
 // NewLineParser creates a new LineParser.
@@ -36,13 +36,13 @@ type LineParser struct {
 // allowing for better testability and flexibility.
 //
 // Value validation follows the keyValidator's capabilities: when it also
-// implements LineValueValidator (as the full internal Validator does), value
+// implements ValueValidator (as the full internal Validator does), value
 // checks run; a keyValidator that does not leaves value validation off
 // entirely — construct through a full Validator to get both.
-func NewLineParser(cfg LineParserConfig, keyValidator LineKeyValidator, auditor LineAuditLogger, expander LineExpander) *LineParser {
-	// If keyValidator also implements LineValueValidator, use it for both
-	var valueValidator LineValueValidator
-	if vv, ok := keyValidator.(LineValueValidator); ok {
+func NewLineParser(cfg LineParserConfig, keyValidator KeyValidator, auditor AuditLogger, expander VariableExpander) *LineParser {
+	// If keyValidator also implements ValueValidator, use it for both
+	var valueValidator ValueValidator
+	if vv, ok := keyValidator.(ValueValidator); ok {
 		valueValidator = vv
 	}
 
@@ -186,7 +186,12 @@ func (p *LineParser) parseValueBytes(value []byte) (string, bool, error) {
 		return "", false, nil
 	}
 
-	// Fast byte-level trim for leading/trailing whitespace
+	// Fast byte-level trim for leading/trailing whitespace. The raw slice is
+	// kept for the inline-comment search below: bash starts the comment at a
+	// '#' preceded by whitespace even when that whitespace is the gap between
+	// '=' and the value ("KEY= # rotate me" stores an empty value — trimming
+	// before the search glued the '#' onto the value instead).
+	rawValue := value
 	start := 0
 	end := len(value)
 	for start < end && (value[start] == ' ' || value[start] == '\t') {
@@ -238,18 +243,28 @@ func (p *LineParser) parseValueBytes(value []byte) (string, bool, error) {
 	// Unquoted value - remove inline comments using byte-level search
 	// Find the " #" pattern — a '#' preceded by a space OR a tab (bash
 	// starts comments after any whitespace; the tab form previously stayed
-	// in the value).
+	// in the value). The search runs on the raw, untrimmed slice so the
+	// whitespace gap between '=' and a comment also qualifies.
 	commentIdx := -1
-	if len(value) >= 2 {
-		for i := 0; i < len(value)-1; i++ {
-			if (value[i] == ' ' || value[i] == '\t') && value[i+1] == '#' {
+	if len(rawValue) >= 2 {
+		for i := 0; i < len(rawValue)-1; i++ {
+			if (rawValue[i] == ' ' || rawValue[i] == '\t') && rawValue[i+1] == '#' {
 				commentIdx = i
 				break
 			}
 		}
 	}
 	if commentIdx != -1 {
-		value = value[:commentIdx]
+		// Map the raw index into the trimmed slice: the matched separator
+		// may sit inside the leading-whitespace run the trim removed.
+		cut := commentIdx - start
+		if cut < 0 {
+			cut = 0
+		}
+		if cut > len(value) {
+			cut = len(value)
+		}
+		value = value[:cut]
 		// Trim trailing whitespace after comment removal
 		end = len(value)
 		for end > 0 && (value[end-1] == ' ' || value[end-1] == '\t') {
@@ -323,13 +338,8 @@ var escapeTable = [256]byte{
 	'\\': '\\', '"': '"', '$': '$',
 }
 
-// ParseDoubleQuotedBytes handles double-quoted values from a byte slice with escape sequences.
-func ParseDoubleQuotedBytes(value []byte) (string, error) {
-	return parseDoubleQuotedBytes(value, false)
-}
-
-// parseDoubleQuotedBytes is ParseDoubleQuotedBytes with a mode for values
-// that will later pass through variable expansion: keepDollarEscape re-emits
+// parseDoubleQuotedBytes unescapes a double-quoted .env value. keepDollarEscape
+// is for values that will later pass through variable expansion: it re-emits
 // an escaped dollar as "$$", which the expander folds back to one literal
 // dollar. Without it the unescape below would turn "\$5" into "$5" and the
 // expansion pass would then treat the $5 as a reference — the exact escape
@@ -497,12 +507,17 @@ func (p *LineParser) ExpandAll(vars map[string]string, noExpand map[string]struc
 		if err != nil {
 			// Log the failure with its actual cause — ":?" required-variable
 			// and depth errors previously all logged as "cycle detected".
+			// Classification uses Kind (set explicitly at every cycle site), not
+			// a Chain substring: a depth-exceeded chain merely CONTAINS key
+			// names, so any variable named e.g. RECYCLE previously mislabeled
+			// the audit event as a cycle. The Depth==0/Limit==0 shape check
+			// stays as a fallback for errors built without Kind.
 			if expErr, ok := err.(*ExpansionError); ok && expErr.Key != "" {
 				msg := "expansion depth exceeded"
 				switch {
 				case expErr.Kind == ExpansionRequiredKind:
 					msg = "required variable not set"
-				case strings.Contains(expErr.Chain, "cycle"):
+				case expErr.Kind == ExpansionCycleKind || (expErr.Depth == 0 && expErr.Limit == 0):
 					msg = "cycle detected"
 				}
 				_ = p.auditor.LogError(ActionExpand, expErr.Key, msg)

@@ -10,84 +10,70 @@ import (
 // YAML Parser Duplicate-Key Policy
 // ============================================================================
 
-// TestParseYAMLWithPolicy_DuplicateKeys pins the parser-level duplicate-key
-// error. The full policy-outcome matrix (inherit/first/last winning values
+// TestParseYAMLWithPolicy pins the parser-level duplicate-key policy in one
+// suite. The full policy-outcome matrix (inherit/first/last winning values
 // for this same document) is covered loader-level by the root package's
 // TestDuplicateKeyPolicy_YAML (duplicate_key_test.go); the parser-level
-// unique value here is the YAMLError line number of the duplicate.
-func TestParseYAMLWithPolicy_DuplicateKeys(t *testing.T) {
-	const doc = "KEY: first\nKEY: second\n"
+// unique values here are the YAMLError line number of the duplicate (root
+// and nested), and the pool hygiene of the FirstWins branch (the discarded
+// duplicate subtree returns to the value pool; the kept value survives
+// intact).
+func TestParseYAMLWithPolicy(t *testing.T) {
+	t.Run("root duplicate reports its line", func(t *testing.T) {
+		const doc = "KEY: first\nKEY: second\n"
 
-	tests := []struct {
-		name     string
-		policy   DuplicateKeyPolicy
-		wantLine int
-	}{
-		{name: "error reports duplicate at its line", policy: DuplicateKeyError, wantLine: 2},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			value, err := ParseYAMLWithPolicy([]byte(doc), 10, tt.policy)
-			if err == nil {
-				t.Fatal("ParseYAMLWithPolicy() error = nil, want duplicate-key error")
-			}
-			var yamlErr *YAMLError
-			if !errors.As(err, &yamlErr) {
-				t.Fatalf("error %v is not *YAMLError", err)
-			}
-			if !errors.Is(err, ErrDuplicateKey) {
-				t.Errorf("error %v does not match ErrDuplicateKey via errors.Is", err)
-			}
-			if yamlErr.Line != tt.wantLine {
-				t.Errorf("YAMLError.Line = %d, want %d (line of the duplicate)", yamlErr.Line, tt.wantLine)
-			}
-			ReleaseValue(value)
-		})
-	}
-}
-
-// TestParseYAMLWithPolicy_NestedDuplicate ensures the policy applies at any
-// mapping depth, not just the document root, and that the reported line is
-// the duplicate occurrence's own line.
-func TestParseYAMLWithPolicy_NestedDuplicate(t *testing.T) {
-	const doc = "outer:\n  inner: one\n  inner: two\n"
-
-	value, err := ParseYAMLWithPolicy([]byte(doc), 10, DuplicateKeyError)
-	if err == nil {
+		value, err := ParseYAMLWithPolicy([]byte(doc), 10, DuplicateKeyError)
+		if err == nil {
+			t.Fatal("ParseYAMLWithPolicy() error = nil, want duplicate-key error")
+		}
+		var yamlErr *YAMLError
+		if !errors.As(err, &yamlErr) {
+			t.Fatalf("error %v is not *YAMLError", err)
+		}
+		if !errors.Is(err, ErrDuplicateKey) {
+			t.Errorf("error %v does not match ErrDuplicateKey via errors.Is", err)
+		}
+		if yamlErr.Line != 2 {
+			t.Errorf("YAMLError.Line = %d, want 2 (line of the duplicate)", yamlErr.Line)
+		}
 		ReleaseValue(value)
-		t.Fatal("ParseYAMLWithPolicy() error = nil, want duplicate-key error at nested level")
-	}
-	var yamlErr *YAMLError
-	if !errors.As(err, &yamlErr) {
-		t.Fatalf("error %v is not *YAMLError", err)
-	}
-	if !errors.Is(err, ErrDuplicateKey) {
-		t.Errorf("error %v does not match ErrDuplicateKey via errors.Is", err)
-	}
-	if yamlErr.Line != 3 {
-		t.Errorf("YAMLError.Line = %d, want 3 (line of the nested duplicate)", yamlErr.Line)
-	}
-}
+	})
 
-// TestParseYAMLWithPolicy_FirstWinsReleasesTree guards the pool hygiene of
-// the FirstWins branch: the discarded duplicate subtree is returned to the
-// value pool (a smoke test — pool internals are not observable, so this
-// mainly pins that the kept value survives intact).
-func TestParseYAMLWithPolicy_FirstWinsKeepsTree(t *testing.T) {
-	const doc = "a: 1\nb:\n  c: 2\na: 9\n"
+	t.Run("nested duplicate reports its own line", func(t *testing.T) {
+		const doc = "outer:\n  inner: one\n  inner: two\n"
 
-	value, err := ParseYAMLWithPolicy([]byte(doc), 10, DuplicateKeyFirstWins)
-	if err != nil {
-		t.Fatalf("ParseYAMLWithPolicy() error = %v", err)
-	}
-	defer ReleaseValue(value)
-	if value.Map["a"].Scalar != "1" {
-		t.Errorf("a = %q, want %q (first occurrence)", value.Map["a"].Scalar, "1")
-	}
-	if value.Map["b"].Map["c"].Scalar != "2" {
-		t.Errorf("b.c = %q, want %q (sibling tree unaffected)", value.Map["b"].Map["c"].Scalar, "2")
-	}
+		value, err := ParseYAMLWithPolicy([]byte(doc), 10, DuplicateKeyError)
+		if err == nil {
+			ReleaseValue(value)
+			t.Fatal("ParseYAMLWithPolicy() error = nil, want duplicate-key error at nested level")
+		}
+		var yamlErr *YAMLError
+		if !errors.As(err, &yamlErr) {
+			t.Fatalf("error %v is not *YAMLError", err)
+		}
+		if !errors.Is(err, ErrDuplicateKey) {
+			t.Errorf("error %v does not match ErrDuplicateKey via errors.Is", err)
+		}
+		if yamlErr.Line != 3 {
+			t.Errorf("YAMLError.Line = %d, want 3 (line of the nested duplicate)", yamlErr.Line)
+		}
+	})
+
+	t.Run("FirstWins keeps the first subtree", func(t *testing.T) {
+		const doc = "a: 1\nb:\n  c: 2\na: 9\n"
+
+		value, err := ParseYAMLWithPolicy([]byte(doc), 10, DuplicateKeyFirstWins)
+		if err != nil {
+			t.Fatalf("ParseYAMLWithPolicy() error = %v", err)
+		}
+		defer ReleaseValue(value)
+		if value.Map["a"].Scalar != "1" {
+			t.Errorf("a = %q, want %q (first occurrence)", value.Map["a"].Scalar, "1")
+		}
+		if value.Map["b"].Map["c"].Scalar != "2" {
+			t.Errorf("b.c = %q, want %q (sibling tree unaffected)", value.Map["b"].Map["c"].Scalar, "2")
+		}
+	})
 }
 
 // ============================================================================

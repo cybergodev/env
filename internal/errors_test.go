@@ -398,3 +398,53 @@ func TestSentinelErrors(t *testing.T) {
 		})
 	}
 }
+
+// TestTypeError_MultiErrorRendering pins the aggregated rendering branch:
+// two or more field errors use the "N field errors:" list form (one indented
+// entry each), single-failure stays the bare message, and errors.Is/As reach
+// every wrapped field error through Unwrap.
+func TestTypeError_MultiErrorRendering(t *testing.T) {
+	age := &MarshalError{Field: "AGE", Message: "bad"}
+	ratio := &MarshalError{Field: "RATIO", Message: "worse"}
+
+	one := &TypeError{Errors: []error{age}}
+	if msg := one.Error(); msg != age.Error() {
+		t.Errorf("single-failure Error() = %q, want the bare field error %q", msg, age.Error())
+	}
+
+	multi := &TypeError{Errors: []error{age, ratio}}
+	msg := multi.Error()
+	if !strings.HasPrefix(msg, "2 field errors:") {
+		t.Errorf("multi-failure Error() = %q, want the %q prefix", msg, "2 field errors:")
+	}
+	for _, want := range []string{age.Error(), ratio.Error()} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("multi-failure Error() = %q, want it to list %q", msg, want)
+		}
+	}
+
+	// errors.As traverses the aggregate and binds the first matching error.
+	var me *MarshalError
+	if !errors.As(multi, &me) || me != age {
+		t.Errorf("errors.As on the aggregate bound %v, want the first field error", me)
+	}
+}
+
+// TestExpansionErrorMessage_CycleKind pins the rendering of expansion-time
+// cycle errors (Kind = ExpansionCycleKind, Depth/Limit set by the expander):
+// they must report the cycle chain, not a meaningless "depth limit (2/0)"
+// ratio — the pre-Kind misdiagnosis class.
+func TestExpansionErrorMessage_CycleKind(t *testing.T) {
+	err := &ExpansionError{Key: "A", Depth: 2, Chain: "A -> B", Kind: ExpansionCycleKind}
+	got := err.Error()
+	if strings.Contains(got, "(2/0)") || strings.Contains(got, "depth limit") {
+		t.Errorf("cycle-kind error rendered as a depth failure: %q", got)
+	}
+	if !strings.Contains(got, "A -> B") {
+		t.Errorf("cycle-kind error dropped the chain: %q", got)
+	}
+	// A cycle is still an expansion-depth-class failure for errors.Is.
+	if !errors.Is(err, ErrExpansionDepth) {
+		t.Errorf("errors.Is(cycle-kind error, ErrExpansionDepth) = false, want true")
+	}
+}

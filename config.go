@@ -19,7 +19,8 @@ type FileConfig struct {
 	FailOnMissingFile bool
 	// OverwriteExisting allows overwriting environment variables that are already set.
 	OverwriteExisting bool
-	// AutoApply calls Apply automatically after loading files in New.
+	// AutoApply calls Apply automatically after loading files — the initial
+	// load in New and every subsequent LoadFiles call, not just construction.
 	AutoApply bool
 }
 
@@ -32,7 +33,9 @@ type ValidationConfig struct {
 	// ForbiddenKeys lists keys that are always rejected. Set returns ErrForbiddenKey if any are present.
 	ForbiddenKeys []string
 	// KeyPattern is a custom regexp for validating key names. Nil uses the
-	// fast built-in check (DefaultKeyPattern). The pattern may restrict keys
+	// fast built-in byte-level check; DefaultConfig() seeds this field from
+	// the DefaultKeyPattern global (assign that global during init). The
+	// pattern may restrict keys
 	// to any namespace or shape (e.g. ^MYAPP_[A-Z0-9_]*$) — it does not have
 	// to match any particular sample key. Validate rejects only patterns
 	// that would accept unsafe keys: ones matching the empty string, keys
@@ -162,6 +165,11 @@ type ParsingConfig struct {
 	// configuration file cannot read unrelated process secrets (SEC-03).
 	// Set to ExpansionFileThenProcess to restore dotenv-style process fallback
 	// for files you trust.
+	//
+	// CAVEAT: the scope (and the expansion depth/length limits) are enforced
+	// by the BUILT-IN expander only. Setting CustomExpander transfers full
+	// responsibility for scope/depth/length enforcement to that expander —
+	// ExpansionFileOnly does not constrain it.
 	ExpansionScope ExpansionScope
 	// DuplicateKeyPolicy resolves duplicate keys WITHIN one source document
 	// (see DuplicateKeyPolicy for the per-format semantics of the default).
@@ -190,7 +198,10 @@ type ComponentConfig struct {
 	// Must be safe for concurrent use.
 	CustomValidator Validator
 	// CustomExpander replaces the built-in variable expander. Nil uses the default.
-	// Must be safe for concurrent use.
+	// Must be safe for concurrent use. It fully replaces the built-in
+	// expander's policy too: ExpansionScope (SEC-03) and the expansion
+	// depth/length limits are not applied to it — the custom implementation
+	// owns that enforcement.
 	CustomExpander VariableExpander
 	// CustomAuditor replaces the built-in audit logger. Nil uses the default.
 	// Must be safe for concurrent use.

@@ -93,42 +93,15 @@ var visitedMapPool = sync.Pool{
 }
 
 // getVisitedMap retrieves a map from the pool.
-// Returns a fallback map if the pool returns an unexpected type.
 func getVisitedMap() map[string]bool {
-	m, ok := visitedMapPool.Get().(map[string]bool)
-	if !ok {
-		// Fallback: create new map if pool returns unexpected type
-		return make(map[string]bool, 16)
-	}
-	return m
+	return pooledMapGet[bool](&visitedMapPool, 16)
 }
 
-// putVisitedMap returns a map to the pool after clearing it.
-// SECURITY: This function ensures complete clearing before returning to pool
-// to prevent cross-request contamination and false positive cycle detection.
+// putVisitedMap returns a map to the pool after clearing it (size-gated; see
+// pooledMapPut). Complete clearing prevents cross-request contamination and
+// false positive cycle detection.
 func putVisitedMap(m map[string]bool) {
-	if m == nil {
-		return
-	}
-	// Check size before clearing - we want to avoid pooling very large maps
-	// that could waste memory.
-	size := len(m)
-
-	// Don't pool very large maps (check original size before clearing)
-	// Use <= to include maps at exactly MaxPooledMapSize
-	if size > MaxPooledMapSize {
-		// Map is too large, just discard it - let GC reclaim its memory
-		return
-	}
-
-	// SECURITY: Use clear() builtin (Go 1.21+) for guaranteed complete clearing.
-	// clear() is O(1) and reliably sets the map length to 0.
-	// This is more efficient than the explicit deletion loop (~2-5% faster)
-	// and equally safe because clear() is a language guarantee.
-	clear(m)
-
-	// Map is safely cleared and within size limit, return to pool
-	visitedMapPool.Put(m)
+	pooledMapPut(&visitedMapPool, m, MaxPooledMapSize)
 }
 
 // ExpanderConfig holds configuration for creating a new Expander.
@@ -295,6 +268,66 @@ func (e *Expander) expandFull(s string) (string, error) {
 	return e.expandWithDepth(s, 0, visited)
 }
 
+// validKey applies the expander's key-validation rule: the fast byte-level
+// check under the default pattern, the configured regexp otherwise.
+func (e *Expander) validKey(key string) bool {
+	if e.useDefaultCheck {
+		return isValidDefaultKey(key)
+	}
+	return e.keyPattern.MatchString(key)
+}
+
+// bracedLookup carries the operator resolution of one ${...} reference up to
+// (but excluding) recursion.
+type bracedLookup struct {
+	value   string // resolved value (set value, or the selected default)
+	ok      bool   // variable was set, or a default was selected
+	assign  bool   // ':=' on an unset variable: record the write-back
+	literal bool   // single-quoted source: insert verbatim, no recursion
+}
+
+// resolveBraced is the operator-resolution core shared by the leaf fast path
+// and expandBracedVariable so the two cannot drift (a previous divergence
+// between these paths caused the documented :? regression). It applies no
+// key validation — callers enforce the shared invalid-key rule first — and
+// performs the :? required check (SEC-05: the file-supplied message is never
+// echoed into the error) plus lookup/default/assignment/literal selection.
+// No recursion and no cycle detection: callers continue from the returned
+// resolution.
+func (e *Expander) resolveBraced(key, defaultValue string, opType byte, hasDefault bool) (bracedLookup, error) {
+	// POSIX ":" null rule: an empty value counts as unset for :?. :- and :=
+	// diverge deliberately (see the null-rule note in expandBracedVariable).
+	if hasDefault && opType == '?' {
+		value, ok := e.lookup(key)
+		if !ok || value == "" {
+			return bracedLookup{}, &ExpansionError{
+				Key:   key,
+				Kind:  ExpansionRequiredKind,
+				Chain: "required variable not set",
+			}
+		}
+		_, literal := e.literal[key]
+		return bracedLookup{value: value, ok: true, literal: literal}, nil
+	}
+
+	value, ok := e.lookup(key)
+	// ':=' on an unset variable assigns the expanded default; the write-back
+	// is recorded by the caller after the value is fully expanded.
+	assign := !ok && hasDefault && opType == '='
+	if !ok {
+		if hasDefault {
+			value = defaultValue
+		} else {
+			return bracedLookup{}, nil
+		}
+	}
+	var literal bool
+	if ok {
+		_, literal = e.literal[key]
+	}
+	return bracedLookup{value: value, ok: true, assign: assign, literal: literal}, nil
+}
+
 // expandSingleSimpleVar handles $VAR syntax with leaf-value fast path.
 // Skips the visited map allocation when the resolved value has no further $ references.
 func (e *Expander) expandSingleSimpleVar(s string) (string, error) {
@@ -387,76 +420,43 @@ func (e *Expander) expandSingleBracedVar(s string) (string, error) {
 	// Parse operator (:-,:=,:?) via the shared parser
 	key, defaultValue, opType, hasDefault := parseBraceOperator(content)
 
-	if hasDefault && opType == '?' {
-		value, ok := e.lookup(key)
-		if !ok || value == "" {
-			// SECURITY (SEC-05): do not echo the file-supplied :? message
-			// into the error struct (see expandBracedVariable).
-			return "", &ExpansionError{
-				Key:   key,
-				Kind:  ExpansionRequiredKind,
-				Chain: "required variable not set",
-			}
-		}
-		// Value is set — if entire string consumed and no $, return directly
-		// (bounded — see boundValue)
-		if end+1 == len(s) && strings.IndexByte(value, '$') == -1 {
-			return e.boundValue(value)
-		}
-		// Fall through to full expansion
-	}
-
-	// Validate key
-	var valid bool
-	if e.useDefaultCheck {
-		valid = isValidDefaultKey(key)
-	} else {
-		valid = e.keyPattern.MatchString(key)
-	}
-	if !valid {
+	// Shared invalid-key rule: verbatim reference, preserving any literal
+	// suffix via the general path ("${1BAD} tail" — same rule as
+	// expandBracedVariable).
+	if !e.validKey(key) {
 		if end+1 == len(s) {
 			return s[:end+1], nil
 		}
-		// Invalid key with a literal suffix — the general path returns the
-		// reference verbatim and preserves the suffix ("${1BAD} tail").
 		return e.expandFull(s)
 	}
 
-	// Look up the value
-	value, ok := e.lookup(key)
-	// ':=' on an unset variable assigns the expanded default; on this leaf
-	// fast path the raw default has no '$', so it is already expanded.
-	assign := !ok && hasDefault && opType == '='
-	if !ok {
-		if hasDefault {
-			value = defaultValue
-		} else if end+1 == len(s) {
+	// Shared operator resolution; this path's only special ability is
+	// returning a leaf value (no further $) without a visited map.
+	r, err := e.resolveBraced(key, defaultValue, opType, hasDefault)
+	if err != nil {
+		return "", err
+	}
+	if r.ok && r.literal {
+		// Literal (single-quoted) source: verbatim when the reference spans
+		// the whole string; otherwise the general path inserts it verbatim.
+		if end+1 == len(s) {
+			return r.value, nil
+		}
+		return e.expandFull(s)
+	}
+	if !r.ok {
+		// Unset without default: empty result, keep any literal suffix.
+		if end+1 == len(s) {
 			return "", nil
-		} else {
-			// Unset variable with a literal suffix — keep the suffix.
-			return e.expandFull(s)
 		}
+		return e.expandFull(s)
 	}
-
-	// Literal (single-quoted) source: verbatim when the reference spans the
-	// whole string; otherwise the general path inserts it verbatim via
-	// expandBracedVariable's literal check.
-	if ok {
-		if _, literal := e.literal[key]; literal {
-			if end+1 == len(s) {
-				return value, nil
-			}
-			return e.expandFull(s)
+	// Leaf value (no $) and entire string consumed (bounded — see boundValue)
+	if end+1 == len(s) && strings.IndexByte(r.value, '$') == -1 {
+		if r.assign {
+			e.recordAssign(key, r.value)
 		}
-	}
-
-	// Fast path: leaf value (no $) and entire string consumed (bounded —
-	// see boundValue)
-	if end+1 == len(s) && strings.IndexByte(value, '$') == -1 {
-		if assign {
-			e.recordAssign(key, value)
-		}
-		return e.boundValue(value)
+		return e.boundValue(r.value)
 	}
 
 	// Need full expansion with cycle detection
@@ -594,7 +594,13 @@ func (e *Expander) expandWithDepth(s string, depth int, visited map[string]bool)
 
 // expandVariable expands a single variable reference starting at the beginning of s.
 // Returns the expanded value and the number of characters consumed.
+// Total for any input, including the empty string (defensive: every caller
+// currently passes len(s) >= 2), so the fallback below can never index s[:1]
+// out of range.
 func (e *Expander) expandVariable(s string, depth int, visited map[string]bool) (string, int, error) {
+	if len(s) == 0 {
+		return "", 0, nil
+	}
 	if len(s) < 2 || s[0] != '$' {
 		return s[:1], 1, nil
 	}
@@ -633,104 +639,58 @@ func (e *Expander) expandBracedVariable(s string, depth int, visited map[string]
 	// Check for default value syntax (:-, :=, :?) via the shared parser
 	key, defaultValue, opType, hasDefault := parseBraceOperator(content)
 
-	// Handle :? operator specially
-	if hasDefault && opType == '?' {
-		value, ok := e.lookup(key)
-		if !ok || value == "" {
-			// SECURITY (SEC-05): the :? message is file content — echoing
-			// it into the error leaks attacker-controlled (or
-			// secret-bearing) text; the masked Key already identifies the
-			// variable.
-			return "", end + 1, &ExpansionError{
-				Key:   key,
-				Kind:  ExpansionRequiredKind,
-				Chain: "required variable not set",
-			}
-		}
-		// The set-value must be expanded like the plain ${VAR} path below:
-		// it may itself contain $VAR references (HOST=$BASE with
-		// ${HOST:?required} must yield the expansion of $BASE, not the raw
-		// "$BASE" — regression: this branch previously returned the value
-		// unexpanded). Cycle detection mirrors the main path so a required
-		// variable that participates in a cycle errors instead of recursing.
-		// Literal (single-quoted) source values are the exception: insert
-		// verbatim, no recursion.
-		if _, literal := e.literal[key]; literal {
-			return value, end + 1, nil
-		}
-		if visited[key] {
-			return "", end + 1, &ExpansionError{
-				Key:   key,
-				Depth: depth,
-				Chain: e.buildChain(visited),
-			}
-		}
-		visited[key] = true
-		expanded, err := e.expandWithDepth(value, depth+1, visited)
-		delete(visited, key)
-		if err != nil {
-			return "", end + 1, err
-		}
-		return expanded, end + 1, nil
+	// Shared invalid-key rule (verbatim reference) before operator handling:
+	// the :? branch used to run first and turned a tolerated invalid
+	// reference into a hard load failure.
+	if !e.validKey(key) {
+		return s[:end+1], end + 1, nil
 	}
 
-	// Validate the key
-	// Use fast byte-level check for default pattern, regex for custom patterns
-	var valid bool
-	if e.useDefaultCheck {
-		valid = isValidDefaultKey(key)
-	} else {
-		valid = e.keyPattern.MatchString(key)
+	// Shared operator resolution (:? required check, lookup, default,
+	// assignment, literal).
+	r, err := e.resolveBraced(key, defaultValue, opType, hasDefault)
+	if err != nil {
+		return "", end + 1, err
 	}
-	if !valid {
-		return s[:end+1], end + 1, nil // Return as-is for invalid keys
+	if !r.ok {
+		return "", end + 1, nil // Return empty for unset variables
+	}
+	// Null-rule divergence (deliberate): :- / := treat an empty string as a
+	// valid explicit value and do NOT trigger the default, while :? follows
+	// the POSIX ":" rule and treats empty as unset. The three operators do
+	// not share one null rule — do not "fix" one to match another without a
+	// changelog entry.
+
+	// Literal (single-quoted) source values insert verbatim — no recursion
+	// and no cycle participation (a cycle through a literal key is
+	// unreachable, matching DetectCycle's treatment of them).
+	if r.literal {
+		return r.value, end + 1, nil
 	}
 
-	// Check for cycles
+	// Mark as visited for cycle detection
 	if visited[key] {
 		return "", end + 1, &ExpansionError{
 			Key:   key,
 			Depth: depth,
 			Chain: e.buildChain(visited),
+			Kind:  ExpansionCycleKind,
 		}
 	}
-
-	// Look up the value
-	value, ok := e.lookup(key)
-	// ':=' on an unset variable assigns the expanded default (POSIX ':=');
-	// the write-back is recorded after the value is fully expanded below.
-	assign := !ok && hasDefault && opType == '='
-	if !ok {
-		// Variable not set - use default if available
-		if hasDefault {
-			value = defaultValue
-		} else {
-			return "", end + 1, nil // Return empty for unset variables
-		}
-	}
-	// Note: An empty string is a valid explicit value and should NOT trigger the default
-
-	// Literal (single-quoted) source values insert verbatim — no recursion
-	// and no cycle participation (a cycle through a literal key is
-	// unreachable, matching DetectCycle's treatment of them).
-	if ok {
-		if _, literal := e.literal[key]; literal {
-			return value, end + 1, nil
-		}
-	}
-
-	// Mark as visited for cycle detection
 	visited[key] = true
 
-	// Recursively expand the value
-	expanded, err := e.expandWithDepth(value, depth+1, visited)
+	// Recursively expand the resolved value: it may itself contain $VAR
+	// references (HOST=$BASE with ${HOST:?required} must yield the expansion
+	// of $BASE, not the raw "$BASE" — a previous form of this branch returned
+	// the value unexpanded).
+	expanded, err := e.expandWithDepth(r.value, depth+1, visited)
 	// Clean up visited marker (manual cleanup is faster than defer)
 	delete(visited, key)
 	if err != nil {
 		return "", end + 1, err
 	}
 
-	if assign {
+	if r.assign {
 		e.recordAssign(key, expanded)
 	}
 
@@ -745,19 +705,24 @@ func (e *Expander) expandSimpleVariable(s string, depth int, visited map[string]
 		return "$", 1, nil
 	}
 
+	// Look up the value FIRST: an unset key terminates at "" (bash/POSIX),
+	// the same order resolveBraced gives the braced path — checking visited
+	// first made "${C:-$C}" with C unset report a cycle while its braced
+	// twin "${C:-${C}}" expanded to empty. A set key still reaches the cycle
+	// check below, so genuine cycles are unchanged.
+	value, ok := e.lookup(key)
+	if !ok {
+		return "", end, nil // Return empty for unset variables
+	}
+
 	// Check for cycles
 	if visited[key] {
 		return "", end, &ExpansionError{
 			Key:   key,
 			Depth: depth,
 			Chain: e.buildChain(visited),
+			Kind:  ExpansionCycleKind,
 		}
-	}
-
-	// Look up the value
-	value, ok := e.lookup(key)
-	if !ok {
-		return "", end, nil // Return empty for unset variables
 	}
 
 	// Literal (single-quoted) source values insert verbatim — no recursion
@@ -895,8 +860,19 @@ func DetectCycle(vars map[string]string, noExpand map[string]struct{}) (string, 
 						// even though A resolves without ever consulting the
 						// default. Loops reachable only through an unused
 						// default are still caught at expansion time by the
-						// visited-map checks.
+						// visited-map checks. A defaulted SELF-reference
+						// (${A:-x}) stays an edge by policy: it is pinned as a
+						// cycle (TestDetectCycle "valid operator still closes
+						// a cycle") — a deliberate fail-closed choice, not an
+						// oversight.
 						i += end
+					} else {
+						// Unbalanced "${": the expander emits everything from
+						// this '$' verbatim (findClosingBrace fails the same
+						// way in expandBracedVariable), so no real edge can
+						// follow — stop scanning instead of fabricating
+						// references from inside the malformed region.
+						break
 					}
 				} else if nextChar == '$' {
 					// Escaped dollar sign, skip
@@ -985,6 +961,7 @@ func (e *Expander) ExpandAllInMap(vars map[string]string, noExpand map[string]st
 		return nil, &ExpansionError{
 			Key:   cycle,
 			Chain: "cycle detected",
+			Kind:  ExpansionCycleKind,
 		}
 	}
 
@@ -1107,24 +1084,11 @@ var lookupCachePool = sync.Pool{
 
 // getLookupCache retrieves a lookup cache from the pool.
 func getLookupCache() map[string]lookupResult {
-	m, ok := lookupCachePool.Get().(map[string]lookupResult)
-	if !ok {
-		return make(map[string]lookupResult, 16)
-	}
-	return m
+	return pooledMapGet[lookupResult](&lookupCachePool, 16)
 }
 
-// putLookupCache returns a lookup cache to the pool after clearing it.
-// SECURITY: clear() (Go 1.21+) guarantees no stale cached values — including
-// resolved secrets — survive into the next use.
+// putLookupCache returns a lookup cache to the pool after clearing it
+// (size-gated; see pooledMapPut).
 func putLookupCache(m map[string]lookupResult) {
-	if m == nil {
-		return
-	}
-	// Check size before clearing — after clear() the length is 0.
-	if len(m) > MaxPooledMapSize {
-		return // too large, let GC reclaim it
-	}
-	clear(m)
-	lookupCachePool.Put(m)
+	pooledMapPut(&lookupCachePool, m, MaxPooledMapSize)
 }

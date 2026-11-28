@@ -151,7 +151,7 @@ func demonstrateExpansionErrors() {
 
 	var expErr *env.ExpansionError
 	if errors.As(err, &expErr) {
-		fmt.Printf("  ExpansionError: kind=ExpansionDepthKind=%v\n",
+		fmt.Printf("  ExpansionError: kind is ExpansionDepthKind: %v\n",
 			expErr.Kind == env.ExpansionDepthKind)
 	}
 

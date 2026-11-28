@@ -206,21 +206,51 @@ func convertYAMLScalar(s string, cfg YAMLFlattenConfig) string {
 	// This avoids the massive allocation from strconv.syntaxError for non-numeric scalars.
 	if cfg.NumberAsString {
 		if looksLikeNumber(s) {
-			// Try integer
+			// Try integer — a canonical decimal spelling ("42", "-7") IS the
+			// render output, so the input string is reused instead of
+			// re-rendering an identical copy (see canonicalDecimal).
 			if num, err := strconv.ParseInt(s, 10, 64); err == nil {
+				if canonicalDecimal(s) {
+					return s
+				}
 				return strconv.FormatInt(num, 10)
 			}
-			// Try float
-			if num, err := strconv.ParseFloat(s, 64); err == nil {
-				if num == float64(int64(num)) {
-					return strconv.FormatInt(int64(num), 10)
-				}
-				return strconv.FormatFloat(num, 'f', -1, 64)
+			// Try float — the render rule is the shared leaf helper so JSON
+			// and YAML cannot drift (see flatten_keys.go).
+			if num, err := strconv.ParseFloat(s, 64); err == nil &&
+				!math.IsInf(num, 0) && !math.IsNaN(num) {
+				return formatFloatLeaf(num)
 			}
 		}
 	}
 
 	return s
+}
+
+// canonicalDecimal reports whether s is already the exact spelling
+// strconv.FormatInt would produce for its value: an optional '-' followed by
+// digits with no leading zero ("0" itself is canonical; "007", "+5" and "-0"
+// are not — they re-render as "7", "5" and "0"). Callers use it to reuse the
+// input string instead of allocating an identical render. s must be non-empty.
+func canonicalDecimal(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	i := 0
+	if s[0] == '-' {
+		if len(s) == 1 || s[1] == '0' {
+			return false
+		}
+		i = 1
+	} else if len(s) > 1 && s[0] == '0' {
+		return false
+	}
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // looksLikeNumber does a cheap byte-level scan to reject strings that
@@ -680,11 +710,34 @@ func (p *flowParser) parseDoubleQuoted() ([]byte, bool) {
 					return nil, false
 				}
 				v, ok := parseHex4(p.s[p.i+2 : p.i+6])
-				if !ok {
+				if !ok || v == 0 {
+					// v == 0: the \u0000 spelling must not smuggle a null byte
+					// past the lexer's explicit \0 rejection — fail the flow
+					// conversion so the caller falls back to the plain-scalar
+					// path, where value validation rejects it with the
+					// documented defense-in-depth message.
 					return nil, false
 				}
-				raw = utf8.AppendRune(raw, rune(v))
-				p.i += 4
+				switch {
+				case v >= 0xD800 && v <= 0xDBFF:
+					// High surrogate: must pair with a following \uDC00-\uDFFF
+					// (same rule as the lexer's scanUnicodeEscape); appending
+					// the halves unpaired would silently emit U+FFFD.
+					if p.i+12 > len(p.s) || p.s[p.i+6] != '\\' || p.s[p.i+7] != 'u' {
+						return nil, false
+					}
+					lo, ok := parseHex4(p.s[p.i+8 : p.i+12])
+					if !ok || lo < 0xDC00 || lo > 0xDFFF {
+						return nil, false
+					}
+					raw = utf8.AppendRune(raw, rune(0x10000+(v-0xD800)<<10+(lo-0xDC00)))
+					p.i += 10 // both escapes; the shared p.i += 2 finishes the first
+				case v >= 0xDC00 && v <= 0xDFFF:
+					return nil, false // lone low surrogate
+				default:
+					raw = utf8.AppendRune(raw, rune(v))
+					p.i += 4
+				}
 			default:
 				return nil, false
 			}

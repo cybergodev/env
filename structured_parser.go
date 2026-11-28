@@ -105,12 +105,80 @@ func newStructuredParserConfig(cfg Config, factory *ComponentFactory) structured
 
 // normalizeStructuredDepth applies the shared depth fallback for the
 // JSONMaxDepth/YAMLMaxDepth fields (<= 0 means the structured default) —
-// previously duplicated in both format constructors.
+// previously duplicated in both format constructors. A literal 1 passes
+// Config.Validate, but leaves always sit at walker-depth >= 1 (the walker
+// checks depth at entry for every value, scalars included), so a flat
+// document already violates it: nothing would ever load. Degrade 1 to the
+// shallowest useful setting — one container level — instead.
 func normalizeStructuredDepth(depth int) int {
 	if depth <= 0 {
 		return defaultStructuredMaxDepth
 	}
+	if depth < 2 {
+		return 2
+	}
 	return depth
+}
+
+// filterByPrefix returns the entries of flat whose key carries prefix — the
+// same rule as file loading (loadFileLocked): uppercase prefix,
+// case-insensitive match. One shared loop for the JSON/YAML one-shot paths
+// and the streaming decoder's Decode, so the "same rule as file loading"
+// invariant is maintained in one place.
+func filterByPrefix(flat map[string]string, prefix string) map[string]string {
+	upperPrefix := internal.ToUpperASCII(prefix)
+	filtered := make(map[string]string, len(flat))
+	for key, val := range flat {
+		if internal.HasUpperPrefix(key, upperPrefix) {
+			filtered[key] = val
+		}
+	}
+	return filtered
+}
+
+// readStructuredInput reads r fully under the configured file-size and
+// line-length limits, strips a leading UTF-8 BOM, and audits read failures.
+// Shared by the single-document (structuredParseResult) and multi-document
+// (yamlParser.ParseAll) structured parse paths.
+//
+// The returned data aliases a pooled buffer: the caller MUST call release
+// exactly once, after it is done with data (deferred past consumption —
+// release clears the buffer, so calling it early zeroes the document). On
+// error no release is returned; the buffer was already cleared and pooled.
+func (c *structuredParserConfig) readStructuredInput(r io.Reader, filename string) (data []byte, release func(), err error) {
+	secureRd := internal.NewSecureReader(r, c.config.MaxFileSize, c.config.MaxLineLength)
+	// Return the pooled reader on every path, matching the .env parser
+	// (parser.go). Without this, each JSON/YAML parse dropped one pooled
+	// SecureReader struct instead of recycling it, and NewSecureReader's
+	// "must be returned to the pool" contract was silently violated.
+	defer internal.ReleaseSecureReader(secureRd)
+	bufPtr := getReaderBuffer()
+	data, err = readAllInto((*bufPtr)[:0], secureRd)
+	// Track the (possibly grown, possibly partially-filled) slice back through
+	// the pool pointer on BOTH paths, so putReaderBuffer clears and pools the
+	// full buffer. On error, data holds the bytes read before the failure —
+	// raw, unmasked file contents — so the buffer is cleared and pooled
+	// immediately below instead of being handed to the caller.
+	*bufPtr = data
+	if err != nil {
+		putReaderBuffer(bufPtr)
+		if errors.Is(err, internal.ErrFileTooLarge) || errors.Is(err, internal.ErrLineTooLong) {
+			_ = c.auditor.LogError(internal.ActionParse, "", err.Error())
+			return nil, nil, &FileError{Path: filename, Op: "size_check", Err: err}
+		}
+		// Generic read failures were previously invisible to the audit
+		// trail entirely (the .env parser logs its equivalents).
+		_ = c.auditor.LogError(internal.ActionParse, "", "read failed: "+MaskSensitiveInString(err.Error()))
+		return nil, nil, err
+	}
+
+	// Strip a leading UTF-8 BOM (EF BB BF): Windows editors prepend one by
+	// default; json.Unmarshal rejects a BOM-prefixed document outright and
+	// the YAML lexer would fold the bytes into the first key. Quoted values
+	// elsewhere in the document are unaffected — only the byte-order mark
+	// at offset 0 is removed.
+	data = bytes.TrimPrefix(data, utf8BOM)
+	return data, func() { putReaderBuffer(bufPtr) }, nil
 }
 
 // structuredParseResult wraps common SecureReader + validation logic for JSON and YAML parsers.
@@ -126,39 +194,13 @@ func (c *structuredParserConfig) structuredParseResult(
 		start = time.Now()
 	}
 
-	secureRd := internal.NewSecureReader(r, c.config.MaxFileSize, c.config.MaxLineLength)
-	// Return the pooled reader on every path, matching the .env parser
-	// (parser.go). Without this, each JSON/YAML parse dropped one pooled
-	// SecureReader struct instead of recycling it, and NewSecureReader's
-	// "must be returned to the pool" contract was silently violated.
-	defer internal.ReleaseSecureReader(secureRd)
-	bufPtr := getReaderBuffer()
-	data, err := readAllInto((*bufPtr)[:0], secureRd)
-	// Track the (possibly grown, possibly partially-filled) slice back through
-	// the pool pointer on BOTH paths, so the deferred putReaderBuffer clears
-	// and pools the full buffer. On error, data holds the bytes read before
-	// the failure — raw, unmasked file contents. The previous error path
-	// pooled the untouched original pointer instead, whose zero length made
-	// clear() a no-op and left those secrets resident in the pool's array.
-	*bufPtr = data
-	defer putReaderBuffer(bufPtr)
+	data, release, err := c.readStructuredInput(r, filename)
 	if err != nil {
-		if errors.Is(err, internal.ErrFileTooLarge) || errors.Is(err, internal.ErrLineTooLong) {
-			_ = c.auditor.LogError(internal.ActionParse, "", err.Error())
-			return nil, &FileError{Path: filename, Op: "size_check", Err: err}
-		}
-		// Generic read failures were previously invisible to the audit
-		// trail entirely (the .env parser logs its equivalents).
-		_ = c.auditor.LogError(internal.ActionParse, "", "read failed: "+MaskSensitiveInString(err.Error()))
 		return nil, err
 	}
-
-	// Strip a leading UTF-8 BOM (EF BB BF): Windows editors prepend one by
-	// default; json.Unmarshal rejects a BOM-prefixed document outright and
-	// the YAML lexer would fold the bytes into the first key. Quoted values
-	// elsewhere in the document are unaffected — only the byte-order mark
-	// at offset 0 is removed.
-	data = bytes.TrimPrefix(data, utf8BOM)
+	// release clears the pooled buffer data aliases — it must run only after
+	// the document has been fully consumed (see readStructuredInput).
+	defer release()
 
 	result, err := flattenFn(data)
 	if err != nil {

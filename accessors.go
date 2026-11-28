@@ -85,6 +85,11 @@ func (l *Loader) Lookup(key string) (string, bool) {
 	// Fast path: simple keys (no dots) — inline the lookup to avoid the
 	// function-value indirection of ResolveKey(key, l.vars.Get).
 	// This lets the compiler emit a direct method call to secureMap.Get.
+	//
+	// COUPLING: the exact/upper probe below MUST stay identical to
+	// internal.ResolveKey's steps 1-2 — a resolution-order change there
+	// silently diverges every dot-free key here. lookup_test.go pins both
+	// paths against the same table.
 	if strings.IndexByte(key, '.') == -1 {
 		if value, ok := l.vars.Get(key); ok {
 			return value, true
@@ -103,8 +108,12 @@ func (l *Loader) Lookup(key string) (string, bool) {
 }
 
 // GetSecure retrieves a SecureValue by key.
-// Uses the same key resolution strategy as Lookup (exact match, uppercase fallback,
-// dot-notation) via internal.ResolveKeyName to ensure consistency.
+// Uses the same key resolution strategy as Lookup's first three steps
+// (exact match, uppercase fallback, dot-notation) via
+// internal.ResolveKeyName. One deliberate exception: the comma-indexed
+// fallback Lookup applies to "LIST.0"-style keys (extracting element 0 of a
+// comma-separated LIST value) has no GetSecure counterpart — that path
+// produces virtual values with no storage key to secure.
 func (l *Loader) GetSecure(key string) *SecureValue {
 	// Lock-free single-key read — see Lookup for the rationale (including
 	// the zero-value Loader guard).

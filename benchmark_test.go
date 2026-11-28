@@ -486,27 +486,9 @@ func BenchmarkBuilderPool(b *testing.B) {
 // Bytes vs String Benchmarks
 // ============================================================================
 
-// BenchmarkParseDoubleQuoted measures double-quoted value parsing with and
-// without escapes (the former NoEscape/WithEscape functions as
-// sub-benchmarks).
-func BenchmarkParseDoubleQuoted(b *testing.B) {
-	inputs := []struct {
-		name  string
-		input string
-	}{
-		{"no-escape", `"simple value"`},
-		{"with-escape", `"value with \"escapes\" and \n newlines"`},
-	}
-	for _, tt := range inputs {
-		b.Run(tt.name, func(b *testing.B) {
-			input := []byte(tt.input)
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				_, _ = internal.ParseDoubleQuotedBytes(input) // benchmark measures the call; result unused
-			}
-		})
-	}
-}
+// BenchmarkParseDoubleQuoted moved to internal (parser_test.go): the
+// benchmarked function is internal-unexported, and the exported wrapper it
+// previously measured was production-dead and has been removed.
 
 // ============================================================================
 // Concurrent Access Benchmarks
@@ -642,6 +624,18 @@ func BenchmarkJSONParser(b *testing.B) {
 	})
 }
 
+// generateNumericYAMLContent creates a YAML document with numVars canonical
+// integer leaves — the scalar-conversion fast path (ports, counts, limits in
+// real config files).
+func generateNumericYAMLContent(numVars int) string {
+	var sb strings.Builder
+	sb.Grow(numVars * 12)
+	for i := 0; i < numVars; i++ {
+		_, _ = fmt.Fprintf(&sb, "n_%d: %d\n", i, 1000+i) // builder writes cannot fail
+	}
+	return sb.String()
+}
+
 // BenchmarkYAMLParser measures YAML parsing across flat sizes and a nested
 // document (the former Small/Medium/Nested functions as sub-benchmarks).
 func BenchmarkYAMLParser(b *testing.B) {
@@ -652,6 +646,11 @@ func BenchmarkYAMLParser(b *testing.B) {
 		cfg := DefaultConfig()
 		cfg.MaxVariables = 200
 		benchParse(b, FormatYAML, "benchmark.yaml", generateYAMLContent(100), cfg)
+	})
+	b.Run("numeric-100", func(b *testing.B) {
+		cfg := DefaultConfig()
+		cfg.MaxVariables = 200
+		benchParse(b, FormatYAML, "benchmark.yaml", generateNumericYAMLContent(100), cfg)
 	})
 	b.Run("nested-99", func(b *testing.B) {
 		cfg := DefaultConfig()

@@ -18,9 +18,10 @@ func MemLockSupported() bool {
 
 // LockMemory locks the specified memory region using VirtualLock.
 // This prevents the memory from being swapped to disk.
-// Note: On Windows, VirtualLock requires SE_LOCK_MEMORY_NAME privilege
-// for locking more than 30 pages. For smaller allocations, it should work
-// without special privileges.
+// Note: VirtualLock is bounded by the process minimum working set — regions
+// above it fail (raise it via SetProcessWorkingSetSize). No privilege is
+// required for VirtualLock itself; SE_LOCK_MEMORY_NAME governs AWE-style
+// physical-page locking, not this API.
 func LockMemory(data []byte) error {
 	if len(data) == 0 {
 		return nil

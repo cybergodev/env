@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strconv"
 	"testing"
+
+	"github.com/cybergodev/env/internal"
 	"time"
 )
 
@@ -1522,5 +1524,43 @@ func TestLookup_CommaSeparatedFallback(t *testing.T) {
 					tt.key, gotValue, gotOK, tt.wantValue, tt.wantOK)
 			}
 		})
+	}
+}
+
+// TestLookup_FastPathMatchesResolveKey pins the dot-free fast path in
+// Loader.Lookup against internal.ResolveKey over the same probe table: the
+// fast path inlines ResolveKey's steps 1-2 (exact, then uppercased probe)
+// and MUST answer identically for every key shape — a resolution-order
+// change on either side has to fail this test, not drift silently.
+func TestLookup_FastPathMatchesResolveKey(t *testing.T) {
+	sm := newSecureMap()
+	for k, v := range map[string]string{
+		"plain":       "v1",
+		"UPPER_ONLY":  "v2",
+		"Mixed":       "v3",
+		"dot.ted.key": "v4",
+		"DOT.ONLY":    "v5",
+	} {
+		sm.Set(k, v)
+	}
+	loader := &Loader{vars: sm}
+
+	keys := []string{
+		"plain", "PLAIN", // exact / upper hit
+		"upper_only", "UPPER_ONLY", // case variants
+		"Mixed", "mixed",
+		"absent", "ABSENT",
+		"dot.ted.key", "DOT.TED.KEY", // dotted, exact and upper
+		"dot.only", "DOT.ONLY",
+		"dot.ted.absent",
+		"", // empty key
+	}
+	for _, key := range keys {
+		direct, directOK := loader.Lookup(key)
+		viaResolve, resolveOK := internal.ResolveKey(key, sm.Get)
+		if directOK != resolveOK || direct != viaResolve {
+			t.Errorf("Lookup(%q) = (%q, %v), ResolveKey = (%q, %v) — fast path drifted",
+				key, direct, directOK, viaResolve, resolveOK)
+		}
 	}
 }

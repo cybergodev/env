@@ -1,4 +1,4 @@
-# Env - Go 高性能环境变量库
+# Env - Go 环境变量管理库
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/cybergodev/env.svg)](https://pkg.go.dev/github.com/cybergodev/env)
 [![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat&logo=go)](https://go.dev/)
@@ -12,7 +12,7 @@
 
 ## 📋 概述
 
-**Env** 是一个生产级零依赖、线程安全的 Go 环境变量管理库，专注于**安全性**、**并发性**和**开发者体验**。
+**Env** 是一个零依赖、线程安全的 Go 环境变量管理库，专注于**安全性**、**并发性**和**开发者体验**。
 
 ### ✨ 核心特性
 
@@ -160,7 +160,8 @@ cfg.DuplicateKeyPolicy = env.DuplicateKeyError // 重复键直接报错（匹配
   **确实含重复键**的文档会被拒绝——`encoding/json` 解码时即丢弃先出现的键，无法
   兑现该策略；无重复键的 JSON 文档正常加载（其在任何策略下解析结果相同）。
   `DuplicateKeyError` 模式（及 FirstWins 的含重复键判定）下，JSON 重复键由保守
-  预扫描按原始字节比较检测；同一键的转义等价拼写不会被检出。
+  预扫描在 JSON 转义解码后比较检出（`a` 与 `a` 视为同一键），边界与
+  `encoding/json` 解码器自身的接受规则一致：其解码器会拒绝的拼写不在检测范围内。
 - **扁平键碰撞恒为错误**（与策略无关）：两个不同源路径展平到同一个键
   （`a_b: 1` 与 `a: {b: 2}` 并存、字面 `a_0` 与数组 `a`、仅大小写不同的两个键），
   此前按 map 遍历顺序随机定胜者，跨运行结果不确定；现在以 `env.ErrDuplicateKey` 报错。
@@ -247,6 +248,59 @@ if err := env.Load(".env"); err != nil {
     log.Fatal(err)
 }
 if err := env.ParseInto(&cfg); err != nil {
+    log.Fatal(err)
+}
+```
+
+**Tag 解析链** — `env:` → `yaml:` → `json:` → 大写字段名。没有 `env` 标签的
+字段直接复用其 yaml/json 名称，同一结构体可同时喂给 `encoding/json`、
+`gopkg.in/yaml.v3` 和本库：
+
+```go
+type DB struct {
+    Host string `yaml:"host_name"`          // 键 host_name / HOST_NAME
+    Port int    `json:"port,omitempty"`     // json 名称同样生效；,omitempty
+}                                            // 在 marshal 时丢弃零值
+type Config struct {
+    DB     DB     `yaml:"database"`           // 嵌套到 database_host
+    Extras map[string]string `yaml:"-"`        // "-" 在第一层命中即跳过
+}
+
+// yaml `,inline` 把嵌套结构体合并进父级键空间：
+type Inline struct {
+    DB DB `yaml:",inline"`                    // 键变为 host_name、port
+}
+```
+
+Tag 名称即键的**原样拼写**（查找时大小写不敏感）；首个逗号之后的选项忽略，
+yaml/json 的 `,inline` 与 `,omitempty` 除外。结构体映射会把**所有**字段失败
+聚合为一个 `*TypeError`（用 `env.IsTypeError` 判断）——每个字段仍会被填充，
+单个字段错误依然可以通过 `errors.As` 取得。
+
+### 流式 YAML
+
+```go
+// 逐文档解码多文档流（结束时返回 io.EOF）
+dec, err := env.NewYAMLDecoder(strings.NewReader("a: 1\n---\nb: 2\n"))
+if err != nil {
+    log.Fatal(err)
+}
+defer dec.Close()
+for {
+    doc, err := dec.Decode() // 或用 dec.DecodeInto(&cfg) 逐文档填充结构体
+    if errors.Is(err, io.EOF) {
+        break // 流结束
+    }
+    if err != nil {
+        log.Fatal(err) // 文档解析或校验失败
+    }
+    fmt.Println(doc) // map[A:1]
+}
+
+// 每次 Encode 追加一个以 '---' 分隔的文档；输出可经
+// UnmarshalYAMLDocuments 读回
+enc := env.NewYAMLEncoder(w)
+if err := enc.Encode(map[string]string{"A": "1"}); err != nil {
     log.Fatal(err)
 }
 ```
@@ -344,6 +398,25 @@ ports: [8080, 8081]
 > 以 `{`/`[` 开头且构成完整 flow 集合的值会展开为前缀/下标键
 > （`k: {"a": 1}` → `K_A`）；若要保留为一个字符串，请加引号。
 
+> **支持的 YAML 子集。** 本解析器把配置读入扁平键值空间，不是通用 YAML 引擎。
+> 需要了解的差异：
+>
+> - **序列**两种合法布局都支持——键自身缩进处的 `- a`（零缩进形式），
+>   以及嵌套键更深层列上的 `- a`——分别展开为 `LIST_0`、`NESTED_LIST_0` 等。
+> - **`...`（文档结束符）** 可以使用；单个文件中出现**第二个 `---` 会被拒绝**
+>   （每文件一个文档）；多文档流请用 `UnmarshalYAMLDocuments`，它按文档返回
+>   扁平化后的键值映射。
+> - **锚点（`&a`）、别名（`*a`）、标签（`!!str`）会被拒绝**，错误信息会指明
+>   特性名称——解析器没有实现这些特性，静默把标记存进值里等于数据损坏。
+>   若本意是字面文本，请加引号（`'*a'`）。
+> - **非法嵌套会被拒绝**：内联标量值后跟更深缩进的行（`key: v` 之后出现更深的
+>   `sub: 1`）会报错，而不是把块静默提升一级并丢弃文件剩余部分。
+> - **双引号转义**：`\uXXXX` 与 `\UXXXXXXXX` 会被解码（支持代理对）；`\x` 与
+>   未知转义保持原文，Windows 路径（`"C:\Users\x"`）不受影响；`\0` 与 `\u0000`
+>   被拒绝。加引号的标量永不做类型转换。**未加引号的数字形标量会被规范化**
+>   （`007` → `7`、`1.50` → `1.5`、`1e3` → `1000`）——此类值请加引号，或设置
+>   `YAMLNumberAsString = false` 以保留原文。
+
 ---
 
 ## 🔄 序列化 / 反序列化
@@ -367,7 +440,26 @@ env.UnmarshalInto(m, &config)               // map 转结构体
 
 // 字符串直接转结构体
 env.UnmarshalStruct("PORT=8080\nDEBUG=true", &config, env.FormatEnv)
+
+// 多文档 YAML 流：每个文档返回一个扁平化 map
+// （以 '---' 分隔；'...' 结束文档；空文档被跳过）
+docs, _ := env.UnmarshalYAMLDocuments("a: 1\n---\nb: 2\n")
+docs, _ := env.UnmarshalYAMLDocumentsWithConfig(cfg, yamlStream)
+
+// 多文档流：每次调用处理一个文档
+dec, _ := env.NewYAMLDecoder(r)   // Decode / DecodeInto，结束时返回 io.EOF
+enc := env.NewYAMLEncoder(w)      // Encode 写入 '---' 分隔的文档
 ```
+
+> 文件加载保持严格的单文档规则：加载的文件中出现第二个 `---` 会报错，
+> 因为环境变量没有文档维度。合法携带多个文档的流请使用
+> `UnmarshalYAMLDocuments`。
+
+> **YAML 输出为嵌套形状。** `Marshal(…, FormatYAML)` 会把下划线键重建为
+> 层级结构（`A_B` → `A:\n  B: …`，与 JSON 输出器一致），并把多行值输出为
+> 字面块标量（`|`、`|-`、`|+`；当某行内容以空白开头时使用显式 `|2` 缩进
+> 指示符）。每份输出都保证能被本库加载：无法安全嵌套的键（下划线切分出
+> 空段）与嵌套冲突会回退为顶层平铺键。
 
 > **Marshal 会拒绝加载器本就拒绝的键。** 输出文档必须能被本库自身加载，
 > 因此当键不被对应读取器接受时，`Marshal` 返回 `*MarshalError`：
@@ -404,12 +496,12 @@ API_KEY=${API_KEY:?API_KEY must be set}
 FULL_URL=https://${HOST}:${PORT:-443}
 ```
 
-与 POSIX shell 行为的两处刻意差异:
+与 POSIX shell 行为的两处刻意差异：
 
-- **`EMPTY` 设为空字符串时,`${EMPTY:-default}` 保留空字符串**。`:-` 默认值仅在变量**未设置**时生效(空字符串是有效的显式值),而 POSIX 中 `:-` 对空值同样生效。
-- **`${}` 展开为字面量 `{}`**,而不是像 bash 那样报 "bad substitution" 错误。
+- **`EMPTY` 设为空字符串时，`${EMPTY:-default}` 保留空字符串**。`:-` 默认值仅在变量**未设置**时生效（空字符串是有效的显式值），而 POSIX 中 `:-` 对空值同样生效。
+- **`${}` 展开为字面量 `{}`**，而不是像 bash 那样报 "bad substitution" 错误。
 
-`:=` 赋值语义:文件加载期间,展开后的默认值会赋给该变量 —— 对本次遍历中排在后面的键的引用可见(键按排序顺序处理,结果因此是确定性的),并且像普通解析变量一样出现在加载结果 map 中。已经设置过的变量(文件内或进程环境中)不会被重新赋值。
+`:=` 赋值语义：文件加载期间，展开后的默认值会赋给该变量——对本次遍历中排在后面的键的引用可见（键按排序顺序处理，结果因此是确定性的），并且像普通解析变量一样出现在加载结果 map 中。已经设置过的变量（文件内或进程环境中）不会被重新赋值。
 
 ---
 
@@ -464,6 +556,7 @@ defer secret.Release()
 | `IsClosed()` | 检查是否已关闭 |
 | `IsMemoryLocked()` | 检查内存是否受保护（防止交换到磁盘） |
 | `MemoryLockError()` | 获取内存锁定失败的错误信息 |
+| `MarshalJSON()` / `MarshalText()` | 受控序列化输出——基于反射的序列化器（`json.Marshal`、文本编码器）拿不到明文 |
 
 ---
 
@@ -620,7 +713,7 @@ cfg.AllowedKeys    = []string{"PORT", "DEBUG"}  // 空 = 允许所有
 cfg.ForbiddenKeys  = []string{"PATH"}           // 阻止危险键
 cfg.ValidateValues = true
 cfg.ValidateUTF8   = true
-cfg.KeyPattern     = nil                  // nil = DefaultKeyPattern
+cfg.KeyPattern     = nil                  // nil = built-in fast key check
 
 // === 安全限制（LimitsConfig）===
 cfg.MaxFileSize       = 8 << 20   // 8 MB
@@ -633,7 +726,7 @@ cfg.MaxExpansionDepth = 5
 // === 解析（ParsingConfig）===
 cfg.AllowExportPrefix  = true                     // 允许 "export KEY=value" 语法
 cfg.AllowYamlSyntax    = false                    // .env 中的 YAML 风格值
-cfg.ExpandVariables    = true                     // 展开 ${VAR}(仅 .env;JSON/YAML 不展开)
+cfg.ExpandVariables    = true                     // 展开 ${VAR}（仅 .env；JSON/YAML 永不展开）
 cfg.DuplicateKeyPolicy = env.DuplicateKeyInherit  // Inherit / FirstWins / LastWins / Error
 cfg.ExpansionScope     = env.ExpansionFileOnly    // ${VAR} 仅从文件内变量解析(SEC-03)
 
@@ -719,7 +812,8 @@ if errors.As(err, &parseErr) {
 **哨兵错误：** `ErrFileNotFound`、`ErrFileTooLarge`、`ErrLineTooLong`、`ErrInvalidKey`、
 `ErrForbiddenKey`、`ErrSecurityViolation`、`ErrInvalidValue`、`ErrMissingRequired`、
 `ErrMaxVariables`、`ErrExpansionDepth`、`ErrClosed`、`ErrInvalidConfig`、
-`ErrNotInitialized`、`ErrAlreadyInitialized`、`ErrDuplicateKey`、`ErrAuditFailed`
+`ErrNotInitialized`、`ErrAlreadyInitialized`、`ErrDuplicateKey`、`ErrAuditFailed`、
+`ErrValidateRequiredUnsupported`
 
 **结构化错误类型：** `ParseError`（文件/行号）、`ValidationError`、`SecurityError`、
 `FileError`、`ExpansionError`、`JSONError`、`YAMLError`、`MarshalError` —
@@ -765,10 +859,15 @@ if errors.As(err, &parseErr) {
 | `Marshal(data, format?)` | 将 map/struct 转换为格式字符串 |
 | `UnmarshalMap(string, format?)` | 解析格式字符串为 map |
 | `UnmarshalMapWithConfig(cfg, string, format?)` | 按完整 Config 语义一次性解析（策略/限额/校验） |
+| `UnmarshalYAMLDocuments(string)` | 解析多文档 YAML 流（每个文档返回一个扁平 map） |
+| `UnmarshalYAMLDocumentsWithConfig(cfg, string)` | 按完整 Config 语义逐文档解析多文档流 |
 | `UnmarshalStruct(string, &struct, format?)` | 解析字符串到结构体 |
 | `UnmarshalStructWithConfig(cfg, string, &struct, format?)` | 按完整 Config 语义解析到结构体 |
 | `UnmarshalInto(map, &struct)` | 从 map 填充结构体 |
 | `MarshalStruct(struct)` | 将结构体转换为 map |
+| `NewYAMLDecoder(r, cfg?)` | 逐 `Decode`/`DecodeInto` 读取多文档 YAML 流 |
+| `NewYAMLEncoder(w)` | 每次 `Encode` 写入一个 '---' 分隔的 YAML 文档 |
+| `IsTypeError(err)` | 判断结构体映射错误是否为聚合的 `*TypeError` |
 | `IsMarshalError(err)` | 检查是否为序列化错误 |
 | `DefaultConfig()` | 安全默认配置 |
 | `DevelopmentConfig()` | 宽松限制 + 允许覆盖 |
@@ -779,7 +878,7 @@ if errors.As(err, &parseErr) {
 | `NewSecureValueStrict(string)` | 创建 SecureValue，锁定失败时返回错误 |
 | `ResetDefaultLoader()` | 重置单例（测试用，返回 error） |
 | `ClearBytes([]byte)` | 安全清零字节切片 |
-| `ClearInternCache()` | 释放 .env 键驻留缓存（在解析高峰之间调用） |
+| `ClearInternCache()` | 释放 .env 与 YAML 键解析共用的键驻留缓存（在解析高峰之间调用） |
 | `SetMemoryLockEnabled(bool)` | 启用/禁用内存锁定 |
 | `IsMemoryLockEnabled()` | 检查内存锁定是否启用 |
 | `SetMemoryLockStrict(bool)` | 启用锁定失败的严格模式 |
@@ -895,14 +994,20 @@ err := env.ForceRegisterParser(env.FormatEnv, customFactory)
 |:-----|:-----|
 | **分片并发** | 32 分片实现并行访问 |
 | **内存池** | 可复用的 SecureValue、Builder、Scanner 池 |
-| **零分配** | 简单键查找的快速路径 |
-| **基准测试** | 运行 `go test -bench=. -benchmem` |
+| **键驻留** | 有界缓存对 .env/YAML 解析的键去重（`ClearInternCache` 可释放） |
+| **基准测试** | 运行 `go test -bench=. -benchmem`——请在自己的工作负载上验证实际开销 |
 
 ---
 
 ## 📁 示例
 
-完整可运行的示例程序请查看 [examples](examples) 目录，每个示例都是独立目录中的自包含程序。
+完整可运行的示例程序请查看 [examples](examples) 目录，每个主题一个独立目录。
+程序以**仓库根目录为基准**的相对路径读取 [`examples/data/`](examples/data/) 中的共享数据文件，
+因此请从仓库根目录运行：
+
+```bash
+go run ./examples/01_quickstart
+```
 
 | 示例 | 描述 |
 |:-----|:-----|
@@ -919,6 +1024,7 @@ err := env.ForceRegisterParser(env.FormatEnv, customFactory)
 | [11_advanced](examples/11_advanced/) | 变量展开（含 file-only 作用域）、多文件覆盖、前缀过滤、全局加载器控制 |
 | [12_extensibility](examples/12_extensibility/) | 自定义解析器注册（`RegisterParser`）、接口化消费（`EnvGetter`）、自定义组件 |
 | [13_customization](examples/13_customization/) | 自定义 `Validator`/`Expander`/`FileSystem`、fail-closed 审计（`ErrAuditFailed`）、自定义 `Marshaler`/`Unmarshaler`、花括号展开运算符 |
+| [14_yaml_streaming](examples/14_yaml_streaming/) | 多文档 YAML：`UnmarshalYAMLDocuments` 一次性解析、`YAMLDecoder` 惰性流式读取、`YAMLEncoder` 写入与往返 |
 
 示例共享的数据文件位于 [`examples/data/`](examples/data/)。
 

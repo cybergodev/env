@@ -360,6 +360,8 @@ func Validate() error {
 // stays false); Overload is the same preset with OverwriteExisting = true.
 //
 // Returns ErrAlreadyInitialized if the default loader has already been initialized.
+// On ErrAlreadyInitialized the attempted init may already have applied the
+// files to the process environment — treat it as "default loader unchanged".
 //
 // Example:
 //
@@ -407,6 +409,8 @@ func Load(filenames ...string) error {
 //
 // Returns ErrAlreadyInitialized if the default loader has already been
 // initialized — Load, Overload and LoadWithConfig share one default loader.
+// On ErrAlreadyInitialized the attempted init may already have applied the
+// files to the process environment — treat it as "default loader unchanged".
 //
 // Example:
 //
@@ -440,6 +444,8 @@ func Overload(filenames ...string) error {
 // initialize the same shared default loader.
 //
 // Returns ErrAlreadyInitialized if the default loader has already been initialized.
+// On ErrAlreadyInitialized the attempted init may already have applied the
+// files to the process environment — treat it as "default loader unchanged".
 //
 // Example:
 //

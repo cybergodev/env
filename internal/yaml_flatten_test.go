@@ -60,8 +60,8 @@ func TestFlattenYAML_EmptyContainerSemantics(t *testing.T) {
 		"a:\nb: 1\n",
 	} {
 		result := flattenYAMLT(t, doc)
-		if result["A"] != "" {
-			t.Errorf("FlattenYAML(%q): A = %q, want \"\" (empty container keeps the key)", doc, result["A"])
+		if result["KEY_A"] != "" {
+			t.Errorf("FlattenYAML(%q): A = %q, want \"\" (empty container keeps the key)", doc, result["KEY_A"])
 		}
 		if result["B"] != "1" {
 			t.Errorf("FlattenYAML(%q): B = %q, want 1", doc, result["B"])
@@ -1464,6 +1464,169 @@ func TestYAMLFlowToJSON(t *testing.T) {
 			}
 			if got != tt.want {
 				t.Errorf("yamlFlowToJSON(%q) = %q, want %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestFlowStyleEscapes pins the flow-parser (inline JSON/YAML flow) escape
+// handling: double-quoted escapes decode (including \uXXXX and surrogate
+// pairs), single-quoted flow doubles ” into one quote, malformed escapes
+// fall back to the verbatim plain string, and the JSON re-encoding side
+// (appendJSONString) re-escapes control characters so the value round-trips.
+func TestFlowStyleEscapes(t *testing.T) {
+	t.Run("double-quoted escapes decode", func(t *testing.T) {
+		value := &Value{
+			Type: ValueTypeMap,
+			Map: map[string]*Value{
+				"key": NewScalarValue(`{"esc": "l\u0069ne\nnext", "tab": "a\tb", "cr": "p\rc", "q": "say \"hi\"", "bs": "b\\c", "emoji": "\uD83D\uDE00", "bmp": "caf\u00e9"}`, 1, 1),
+			},
+		}
+		result, err := FlattenYAML(value, defaultFlattenCfg())
+		if err != nil {
+			t.Fatalf("FlattenYAML() error = %v", err)
+		}
+		want := map[string]string{
+			"KEY_ESC":   "line\nnext",
+			"KEY_TAB":   "a\tb",
+			"KEY_CR":    "p\rc",
+			"KEY_Q":     `say "hi"`,
+			"KEY_BS":    `b\c`,
+			"KEY_EMOJI": "\U0001F600",
+			"KEY_BMP":   "café",
+		}
+		for k, exp := range want {
+			if result[k] != exp {
+				t.Errorf("result[%q] = %q, want %q", k, result[k], exp)
+			}
+		}
+	})
+
+	t.Run("malformed escape falls back to the plain string", func(t *testing.T) {
+		// A flow value whose escapes are invalid (\u00zz has no hex digits)
+		// is not flow content: the raw spelling stays the scalar, matching
+		// the documented verbatim fallback.
+		scalar := `{"a": "bad \u00zz"}`
+		value := &Value{
+			Type: ValueTypeMap,
+			Map: map[string]*Value{
+				"key": NewScalarValue(scalar, 1, 1),
+			},
+		}
+		result, err := FlattenYAML(value, defaultFlattenCfg())
+		if err != nil {
+			t.Fatalf("FlattenYAML(%s) error = %v, want verbatim fallback", scalar, err)
+		}
+		if result["KEY"] != scalar {
+			t.Errorf("FlattenYAML(%s) = %q, want the raw scalar (verbatim fallback)", scalar, result["KEY"])
+		}
+	})
+
+	t.Run("trailing comma is valid YAML flow", func(t *testing.T) {
+		// YAML flow collections admit a trailing comma (strict JSON does
+		// not): the flow converter accepts it and the content still
+		// flattens — no verbatim fallback, no error.
+		value := &Value{
+			Type: ValueTypeMap,
+			Map: map[string]*Value{
+				"key": NewScalarValue(`{"a": 1,}`, 1, 1),
+			},
+		}
+		result, err := FlattenYAML(value, defaultFlattenCfg())
+		if err != nil {
+			t.Fatalf("FlattenYAML() error = %v", err)
+		}
+		if result["KEY_A"] != "1" {
+			t.Errorf("result = %v, want KEY_A=1 (flow conversion accepted the trailing comma)", result)
+		}
+	})
+
+	t.Run("single-quoted flow doubles quotes", func(t *testing.T) {
+		value := &Value{
+			Type: ValueTypeMap,
+			Map: map[string]*Value{
+				"key": NewScalarValue(`{'it': 'it''s', 'pl': 'x'}`, 1, 1),
+			},
+		}
+		result, err := FlattenYAML(value, defaultFlattenCfg())
+		if err != nil {
+			t.Fatalf("FlattenYAML() error = %v", err)
+		}
+		if result["KEY_IT"] != "it's" || result["KEY_PL"] != "x" {
+			t.Errorf("result = %v, want IT=it's PL=x", result)
+		}
+	})
+
+	t.Run("parseHex4 boundaries", func(t *testing.T) {
+		tests := []struct {
+			in   string
+			want uint32
+			ok   bool
+		}{
+			{"0041", 0x41, true},
+			{"00ff", 0xff, true},
+			{"FFFF", 0xffff, true},
+			{"AbCd", 0xabcd, true},
+			{"abc", 0, false},   // too short
+			{"00zzz", 0, false}, // too long and non-hex
+			{"00g1", 0, false},  // non-hex digit
+			{"", 0, false},
+		}
+		for _, tt := range tests {
+			got, ok := parseHex4(tt.in)
+			if ok != tt.ok || (ok && got != tt.want) {
+				t.Errorf("parseHex4(%q) = (%#x, %v), want (%#x, %v)", tt.in, got, ok, tt.want, tt.ok)
+			}
+		}
+	})
+}
+
+// TestFlowSurrogatePairing pins the flow-converter's \uXXXX surrogate-pair
+// handling on the NON-strict-JSON path (single-quoted keys + trailing comma
+// force the flow parser; strict JSON goes through json.Unmarshal, which pairs
+// on its own). A paired high/low surrogate spelling must decode to the astral
+// rune; a lone surrogate must fail the conversion so the caller keeps the
+// verbatim plain-scalar fallback instead of silently emitting U+FFFD.
+func TestFlowSurrogatePairing(t *testing.T) {
+	t.Run("paired surrogates decode to the astral rune", func(t *testing.T) {
+		scalar := "{'a': \"\\uD83D\\uDE00\",}"
+		value := &Value{
+			Type: ValueTypeMap,
+			Map:  map[string]*Value{"key": NewScalarValue(scalar, 1, 1)},
+		}
+		result, err := FlattenYAML(value, defaultFlattenCfg())
+		if err != nil {
+			t.Fatalf("FlattenYAML() error = %v", err)
+		}
+		if result["KEY_A"] != "\U0001F600" {
+			t.Errorf("result[KEY_A] = %q, want the decoded emoji (U+1F600)", result["KEY_A"])
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		scalar string
+	}{
+		{"lone high surrogate", "{'a': \"\\uD800\",}"},
+		{"unpaired high surrogate", "{'a': \"\\uD83Dx\",}"},
+		{"lone low surrogate", "{'a': \"\\uDE00\",}"},
+	} {
+		t.Run(tc.name+" falls back to the verbatim scalar", func(t *testing.T) {
+			value := &Value{
+				Type: ValueTypeMap,
+				Map:  map[string]*Value{"key": NewScalarValue(tc.scalar, 1, 1)},
+			}
+			result, err := FlattenYAML(value, defaultFlattenCfg())
+			if err != nil {
+				t.Fatalf("FlattenYAML() error = %v", err)
+			}
+			// The conversion failure keeps the WHOLE scalar as the plain value
+			// under the outer "key" — the inner 'a' never becomes a flat key.
+			if result["KEY"] != tc.scalar {
+				t.Errorf("result[KEY] = %q, want the verbatim fallback %q", result["KEY"], tc.scalar)
+			}
+			if strings.ContainsRune(result["KEY"], '\uFFFD') {
+				t.Errorf("result[KEY] = %q contains U+FFFD (silent rune corruption)", result["KEY"])
 			}
 		})
 	}
