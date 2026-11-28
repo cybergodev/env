@@ -109,6 +109,22 @@ type YAMLError = ierrors.YAMLError
 // This is an alias for internal.MarshalError to maintain backward compatibility.
 type MarshalError = ierrors.MarshalError
 
+// TypeError aggregates the per-field conversion failures of one struct
+// mapping pass (UnmarshalInto / ParseInto / MarshalStruct): every field is
+// still processed and populated, and all failures are reported together
+// instead of aborting at the first one. This is an alias for
+// internal.TypeError.
+type TypeError = ierrors.TypeError
+
+// IsTypeError reports whether err is (or wraps) a *TypeError — the aggregate
+// of every per-field failure of a struct mapping pass. Individual field
+// errors stay reachable through errors.As even without this check, via
+// TypeError.Unwrap.
+func IsTypeError(err error) bool {
+	var te *TypeError
+	return errors.As(err, &te)
+}
+
 // newParseError creates a new ParseError with sanitized content.
 func newParseError(file string, line int, content string, err error) *ParseError {
 	return &ParseError{

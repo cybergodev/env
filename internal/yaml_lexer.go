@@ -30,14 +30,22 @@ func getLexerBuffer() *bytes.Buffer {
 }
 
 // putLexerBuffer returns a bytes.Buffer to the pool.
-// Buffers with capacity exceeding 4096 bytes are discarded
+// Buffers with capacity exceeding MaxPooledByteSliceSize are discarded
 // to prevent memory bloat.
 func putLexerBuffer(buf *bytes.Buffer) {
 	if buf == nil {
 		return
 	}
-	// Don't pool very large buffers
-	if buf.Cap() <= 4096 {
+	// SECURITY: scrub the full backing array before pooling — Reset only
+	// resets the length, so scanned (possibly secret-bearing) content would
+	// otherwise survive in the pooled array across pool cycles. The lexer
+	// uses the buffer as write-only scratch (Reset on Get), so Bytes()
+	// starts at offset 0 and [:cap] spans the whole array. Sibling pools
+	// (putTokenSlice, putReaderBuffer) apply the same discipline.
+	if b := buf.Bytes(); b != nil {
+		clear(b[:cap(b)])
+	}
+	if buf.Cap() <= MaxPooledByteSliceSize {
 		lexerBufferPool.Put(buf)
 	}
 }
@@ -70,6 +78,10 @@ const (
 	// indentation level being dedented TO (the target level), consistently
 	// between the buffered and EOF emit paths.
 	TokenDedent
+	// TokenDocumentEnd represents a document end marker (...). Appended
+	// after TokenDedent so the existing iota positions (pinned implicitly by
+	// symbol-based tests) stay stable.
+	TokenDocumentEnd
 )
 
 // Token represents a YAML token.
@@ -194,7 +206,20 @@ func (l *Lexer) NextToken() (Token, error) {
 // nextToken reads and returns the next token.
 func (l *Lexer) nextToken() (Token, error) {
 	// Skip whitespace except newlines
+	wsStart := l.pos
 	l.skipSpaces()
+	// YAML forbids tabs in indentation. handleNewline's indent counter
+	// rejects them on continuation lines; this dispatch-side twin catches the
+	// first line of input (and any path that bypasses handleNewline), where a
+	// leading tab run would otherwise be silently skipped as separation.
+	if l.pos > wsStart && l.tabIndentViolation(wsStart) {
+		return Token{}, &YAMLError{
+			Line:   l.line,
+			Column: l.column,
+			Message: "tab character in indentation (YAML allows tabs only as separation between tokens, " +
+				"never as indentation)",
+		}
+	}
 
 	if l.pos >= len(l.input) {
 		l.eof = true
@@ -203,7 +228,10 @@ func (l *Lexer) nextToken() (Token, error) {
 		// the machinery exists only to keep the token stream shape regular.
 		if len(l.indents) > 1 {
 			l.indents = l.indents[:len(l.indents)-1]
-			return Token{Type: TokenDedent, Line: l.line, Column: l.column, Indent: len(l.indents) - 1}, nil
+			// Column 1 matches the buffered dedent path: l.column here is the
+			// trailing indent run's width, and column-sensitive consumers must
+			// not mistake the EOF artifact for a more-indented content line.
+			return Token{Type: TokenDedent, Line: l.line, Column: 1, Indent: len(l.indents) - 1}, nil
 		}
 		return Token{Type: TokenEOF, Line: l.line, Column: l.column}, nil
 	}
@@ -226,6 +254,11 @@ func (l *Lexer) nextToken() (Token, error) {
 		return l.scanDocumentStart()
 	}
 
+	// Handle document end marker
+	if ch == '.' && l.isDocumentEnd() {
+		return l.scanDocumentEnd()
+	}
+
 	// Handle comment
 	if ch == '#' {
 		return l.scanComment()
@@ -233,6 +266,9 @@ func (l *Lexer) nextToken() (Token, error) {
 
 	// Handle array item
 	if ch == '-' && l.isDashStart() {
+		if err := l.checkSameLineKeyDash(); err != nil {
+			return Token{}, err
+		}
 		return l.scanDash()
 	}
 
@@ -282,10 +318,23 @@ countLoop:
 		case ' ':
 			newIndent++
 			l.pos++
+			l.column++
 		case '\t':
-			// Treat tab as 2 spaces
-			newIndent += 2
+			// YAML forbids tabs in indentation: they may separate tokens on a
+			// line but never contribute to indent. The old width-2 arithmetic
+			// nested tab-indented lines by aliasing columns, diverging from
+			// every real YAML parser (which rejects the file). Whitespace-only
+			// lines keep tolerating tabs — they carry no structure.
+			if l.lineHasContentAfter() {
+				return Token{}, &YAMLError{
+					Line:   l.line,
+					Column: l.column,
+					Message: "tab character in indentation (YAML allows tabs only as separation between tokens, " +
+						"never as indentation)",
+				}
+			}
 			l.pos++
+			l.column++
 		case '\n', '\r':
 			// Empty line, continue to next
 			if ch == '\r' && l.pos+1 < len(l.input) && l.input[l.pos+1] == '\n' {
@@ -366,6 +415,56 @@ countLoop:
 	return Token{Type: TokenNewline, Line: startLine, Column: l.column}, nil
 }
 
+// atLineContentStart reports whether l.pos begins its line's content: only
+// whitespace (or nothing) precedes it back to a line break or start of
+// input. Document markers are recognized only in this position — the old
+// "preceded by whitespace" clause also matched the value slot after
+// "key: ", where real YAML treats --- and ... as plain scalars, so "a: ..."
+// silently loaded an empty value and "a: ---" misreported a second
+// document.
+func (l *Lexer) atLineContentStart() bool {
+	i := l.pos
+	for i > 0 && (l.input[i-1] == ' ' || l.input[i-1] == '\t') {
+		i--
+	}
+	if i == 0 {
+		return true
+	}
+	b := l.input[i-1]
+	return b == '\n' || b == '\r'
+}
+
+// lineHasContentAfter reports whether any non-whitespace character remains on
+// the current line at or after l.pos (a comment counts as content).
+func (l *Lexer) lineHasContentAfter() bool {
+	for i := l.pos; i < len(l.input); i++ {
+		switch l.input[i] {
+		case ' ', '\t':
+			continue
+		case '\n', '\r':
+			return false
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// tabIndentViolation reports whether the just-skipped whitespace run
+// wsStart..l.pos is line-leading indentation containing a tab in front of
+// content — the dispatch-side twin of handleNewline's in-loop rejection.
+func (l *Lexer) tabIndentViolation(wsStart int) bool {
+	if !l.atLineContentStart() {
+		return false
+	}
+	for i := wsStart; i < l.pos; i++ {
+		if l.input[i] == '\t' {
+			return l.lineHasContentAfter()
+		}
+	}
+	return false
+}
+
 // isDocumentStart checks if current position is a document separator.
 func (l *Lexer) isDocumentStart() bool {
 	if l.pos+2 >= len(l.input) {
@@ -373,8 +472,7 @@ func (l *Lexer) isDocumentStart() bool {
 	}
 	// Check for ---
 	if l.input[l.pos] == '-' && l.input[l.pos+1] == '-' && l.input[l.pos+2] == '-' {
-		// Must be at start of line or after whitespace
-		if l.column == 1 || (l.pos > 0 && (l.input[l.pos-1] == ' ' || l.input[l.pos-1] == '\t')) {
+		if l.atLineContentStart() {
 			// Check what follows
 			if l.pos+3 >= len(l.input) {
 				return true
@@ -394,6 +492,34 @@ func (l *Lexer) scanDocumentStart() (Token, error) {
 	return Token{Type: TokenDocumentStart, Line: l.line, Column: startCol}, nil
 }
 
+// isDocumentEnd checks if current position is a document end marker (...).
+// Mirrors isDocumentStart: the marker must begin its line's content
+// (atLineContentStart) and be followed by whitespace or end of input, so
+// "...text" and a value-position "..." both stay plain data.
+func (l *Lexer) isDocumentEnd() bool {
+	if l.pos+2 >= len(l.input) {
+		return false
+	}
+	if l.input[l.pos] == '.' && l.input[l.pos+1] == '.' && l.input[l.pos+2] == '.' {
+		if l.atLineContentStart() {
+			if l.pos+3 >= len(l.input) {
+				return true
+			}
+			next := l.input[l.pos+3]
+			return next == ' ' || next == '\t' || next == '\n' || next == '\r'
+		}
+	}
+	return false
+}
+
+// scanDocumentEnd scans a document end marker.
+func (l *Lexer) scanDocumentEnd() (Token, error) {
+	startCol := l.column
+	l.pos += 3
+	l.column += 3
+	return Token{Type: TokenDocumentEnd, Line: l.line, Column: startCol}, nil
+}
+
 // isDashStart checks if dash is start of array item.
 func (l *Lexer) isDashStart() bool {
 	if l.pos+1 >= len(l.input) {
@@ -401,6 +527,29 @@ func (l *Lexer) isDashStart() bool {
 	}
 	next := l.input[l.pos+1]
 	return next == ' ' || next == '\t' || next == '\n' || next == '\r'
+}
+
+// checkSameLineKeyDash rejects a block-sequence dash in the value slot of a
+// mapping entry ("key: - item"): real YAML does not allow a block sequence
+// to start on the same line as its key, and loading it as an array silently
+// changed the document's shape. Same-line dashes stay legitimate after a
+// parent dash ("- - x", nested sequences) and after a document marker
+// ("--- - x"), so the rejection keys on the key's colon being the nearest
+// preceding non-space character on the line.
+func (l *Lexer) checkSameLineKeyDash() error {
+	i := l.pos
+	for i > 0 && (l.input[i-1] == ' ' || l.input[i-1] == '\t') {
+		i--
+	}
+	if i > 0 && l.input[i-1] == ':' {
+		return &YAMLError{
+			Line:   l.line,
+			Column: l.column,
+			Message: "a block sequence entry (-) cannot start on the same line as its mapping key; " +
+				"move the dash to the next line",
+		}
+	}
+	return nil
 }
 
 // scanDash scans an array item marker.
@@ -526,9 +675,20 @@ func (l *Lexer) scanKey() (Token, error) {
 		}
 	}
 
+	// Indicator characters cannot begin a plain key (YAML spec); see
+	// scanValue for the rejection rationale.
+	switch l.input[l.pos] {
+	case '&', '*', '!':
+		return Token{}, &YAMLError{
+			Line:    l.line,
+			Column:  l.column,
+			Message: "YAML anchors, aliases, and tags ('&', '*', '!') are not supported by this parser; restructure the document without them",
+		}
+	}
+
 	// Unquoted key: scan by index and slice the input once instead of copying
-	// byte-by-byte through a pooled buffer. The string() conversion makes an
-	// exact-size copy so the token value stays independent of l.input.
+	// byte-by-byte through a pooled buffer. The key goes through the interning
+	// cache (see internTrimmedRange) so re-parsed documents reuse key strings.
 	contentStart := l.pos
 	contentEnd := l.pos
 	for l.pos < len(l.input) {
@@ -565,7 +725,7 @@ func (l *Lexer) scanKey() (Token, error) {
 		contentEnd = l.pos
 	}
 
-	return Token{Type: TokenKey, Value: trimInputRange(l.input, contentStart, contentEnd), Line: startLine, Column: startCol, Indent: l.indent}, nil
+	return Token{Type: TokenKey, Value: internTrimmedRange(l.input, contentStart, contentEnd), Line: startLine, Column: startCol, Indent: l.indent}, nil
 }
 
 // trimInputRange trims ASCII spaces and tabs (and, defensively, CR/LF) from
@@ -579,21 +739,42 @@ func (l *Lexer) scanKey() (Token, error) {
 // input alive for as long as any token value (and any result-map entry built
 // from it) is referenced.
 func trimInputRange(input []byte, start, end int) string {
-	for start < end {
-		c := input[start]
+	lo, hi := trimRangeBounds(input, start, end)
+	return string(input[lo:hi])
+}
+
+// trimRangeBounds returns the [lo,hi) bounds of input[start:end] after
+// trimming ASCII spaces and tabs (and, defensively, CR/LF). Shared by
+// trimInputRange and internTrimmedRange so the trim semantics cannot drift.
+func trimRangeBounds(input []byte, start, end int) (lo, hi int) {
+	lo, hi = start, end
+	for lo < hi {
+		c := input[lo]
 		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
 			break
 		}
-		start++
+		lo++
 	}
-	for end > start {
-		c := input[end-1]
+	for hi > lo {
+		c := input[hi-1]
 		if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
 			break
 		}
-		end--
+		hi--
 	}
-	return string(input[start:end])
+	return lo, hi
+}
+
+// internTrimmedRange trims input[start:end] like trimInputRange and returns
+// the key string through the bounded interning cache (InternKeyBytes): YAML
+// documents re-parsed with the same keys (a config reloaded at runtime, test
+// fixtures) then hit the cache instead of allocating a fresh key string per
+// parse — the same treatment .env keys already get in parseLineBytes. Keys
+// beyond the intern limit return a fresh exact-size copy, identical to
+// trimInputRange.
+func internTrimmedRange(input []byte, start, end int) string {
+	lo, hi := trimRangeBounds(input, start, end)
+	return InternKeyBytes(input[lo:hi])
 }
 
 // isCommentStart reports whether the '#' at input[pos] begins a YAML comment.
@@ -643,6 +824,32 @@ func (l *Lexer) scanValue() (Token, error) {
 		}
 		// Not a block header (content follows on the same line):
 		// plain scalar starting with '|' or '>'.
+	}
+
+	// YAML indicator characters cannot begin a plain scalar (YAML spec), and
+	// this parser implements neither anchors, aliases, nor tags. Rejecting
+	// them loudly replaces the previous behavior of storing "&d" / "*ref" /
+	// "!!str 12" verbatim as the value — silent data corruption for any
+	// document that used the real YAML features.
+	switch ch {
+	case '&':
+		return Token{}, &YAMLError{
+			Line:    l.line,
+			Column:  l.column,
+			Message: "YAML anchor syntax ('&name') is not supported by this parser; restructure the document without anchors, or quote the value if it is meant as literal text",
+		}
+	case '*':
+		return Token{}, &YAMLError{
+			Line:    l.line,
+			Column:  l.column,
+			Message: "YAML alias syntax ('*name') is not supported by this parser; restructure the document without aliases, or quote the value if it is meant as literal text",
+		}
+	case '!':
+		return Token{}, &YAMLError{
+			Line:    l.line,
+			Column:  l.column,
+			Message: "YAML tag syntax ('!tag') is not supported by this parser; remove the tag, or quote the value if it is meant as literal text",
+		}
 	}
 
 	// Unquoted value: scan by index and slice the input once instead of
@@ -715,13 +922,19 @@ func (l *Lexer) peekBlockHeader() (style, chomp byte, explicitIndent int, ok boo
 	}
 	style = l.input[i]
 	i++
-	if i < len(l.input) && (l.input[i] == '+' || l.input[i] == '-') {
-		chomp = l.input[i]
-		i++
-	}
-	if i < len(l.input) && l.input[i] >= '1' && l.input[i] <= '9' {
-		explicitIndent = int(l.input[i] - '0')
-		i++
+	// YAML 1.2 allows the chomping and indentation indicators in either
+	// order ("|-2" and "|2-"): accept each optional slot once, in any
+	// order; anything else after them means plain-scalar content.
+	for k := 0; k < 2; k++ {
+		if chomp == 0 && i < len(l.input) && (l.input[i] == '+' || l.input[i] == '-') {
+			chomp = l.input[i]
+			i++
+			continue
+		}
+		if explicitIndent == 0 && i < len(l.input) && l.input[i] >= '1' && l.input[i] <= '9' {
+			explicitIndent = int(l.input[i] - '0')
+			i++
+		}
 	}
 	for i < len(l.input) && (l.input[i] == ' ' || l.input[i] == '\t') {
 		i++
@@ -800,6 +1013,9 @@ func (l *Lexer) scanBlockScalar(style, chomp byte, explicitIndent int, startLine
 	var lines []string // content lines, blockIndent stripped
 	pendingBlanks := 0 // blank lines waiting to be flushed before content
 	blockIndent := -1  // auto-detected from the first content line
+	// lastUnterminated records that the final content line ran into EOF
+	// without a line break; chomping must not add one the file lacks.
+	lastUnterminated := false
 	if explicitIndent > 0 {
 		blockIndent = parentIndent + explicitIndent
 	}
@@ -810,19 +1026,33 @@ func (l *Lexer) scanBlockScalar(style, chomp byte, explicitIndent int, startLine
 		for j < len(l.input) && l.input[j] == ' ' {
 			j++
 		}
+		// The line ends at the first '\r' or '\n' — the rest of the lexer
+		// (handleNewline, scanKey/scanValue/scanComment) treats a lone CR as
+		// a line break, and an '\n'-only stop let CR-only files run every
+		// "line" to the next LF, silently swallowing later keys into the
+		// scalar body.
 		eol := j
-		for eol < len(l.input) && l.input[eol] != '\n' {
+		for eol < len(l.input) && l.input[eol] != '\n' && l.input[eol] != '\r' {
 			eol++
 		}
 
 		if eol == j {
-			// Blank line (nothing after the indent run). A final
+			// Blank line (nothing after the indent run — an empty LF line or
+			// a bare CR/CRLF terminator, which carries no content). A final
 			// whitespace-only line at EOF ends the block instead.
 			if eol >= len(l.input) {
 				l.pos = len(l.input)
 				break
 			}
-			l.pos = eol + 1
+			l.pos = eol
+			if l.input[l.pos] == '\r' {
+				l.pos++
+				if l.pos < len(l.input) && l.input[l.pos] == '\n' {
+					l.pos++
+				}
+			} else {
+				l.pos++
+			}
 			l.line++
 			l.column = 1
 			pendingBlanks++
@@ -833,9 +1063,11 @@ func (l *Lexer) scanBlockScalar(style, chomp byte, explicitIndent int, startLine
 		if indent <= parentIndent {
 			// Terminator line at or below the key's indentation: rewind
 			// onto the previous line's newline and let the regular
-			// machinery re-scan this line.
+			// machinery re-scan this line. The blank lines consumed since
+			// prevNewline each bumped l.line; subtract them too or every
+			// later token in the document reports an inflated line number.
 			l.pos = prevNewline
-			l.line--
+			l.line -= 1 + pendingBlanks
 			l.column = 1
 			break
 		}
@@ -847,27 +1079,51 @@ func (l *Lexer) scanBlockScalar(style, chomp byte, explicitIndent int, startLine
 				Column:  j - lineStart + 1,
 				Message: fmt.Sprintf("block scalar line indented %d spaces, expected at least %d (explicit indentation indicator)", indent, blockIndent),
 			}
+		} else if indent < blockIndent {
+			// Auto-detected block: a line shallower than the detected indent
+			// (but deeper than parentIndent) ENDS the block — real YAML ends
+			// the scalar there and then rejects the stray indentation. It was
+			// previously absorbed with all its leading spaces stripped,
+			// silently rewriting an outside line into the scalar body. Rewind
+			// onto the previous newline (with the pending-blank correction)
+			// so the regular machinery re-scans this line.
+			l.pos = prevNewline
+			l.line -= 1 + pendingBlanks
+			l.column = 1
+			break
 		}
 
-		// Content line: strip the block indentation (a line indented less
-		// than the auto-detected blockIndent keeps its extra spaces).
-		strip := blockIndent
-		if indent < strip {
-			strip = indent
-		}
-		start := lineStart + strip
-		end := eol
-		if end > start && l.input[end-1] == '\r' {
-			end--
-		}
+		// Content line: strip the block indentation. Every line reaching
+		// here is at least blockIndent deep, so the strip is uniform. eol
+		// already excludes the terminator (it stops AT the first '\r' or
+		// '\n'), so no trailing-CR trim is needed.
+		start := lineStart + blockIndent
 		for k := 0; k < pendingBlanks; k++ {
 			lines = append(lines, "")
 		}
 		pendingBlanks = 0
-		lines = append(lines, string(l.input[start:end]))
+		lines = append(lines, string(l.input[start:eol]))
 
 		prevNewline = eol
-		l.pos = eol + 1
+		// Advance past the line terminator, treating "\r\n" as ONE: a plain
+		// +1 on CRLF would land on the orphan '\n' and count a phantom
+		// blank line per content line.
+		l.pos = eol
+		if l.pos >= len(l.input) {
+			// Content runs to EOF with no terminator: clip/keep must not
+			// invent a trailing break the file does not have, and the EOF
+			// position/line must stay on this content line.
+			lastUnterminated = true
+			break
+		}
+		if l.input[l.pos] == '\r' {
+			l.pos++
+			if l.pos < len(l.input) && l.input[l.pos] == '\n' {
+				l.pos++
+			}
+		} else {
+			l.pos++
+		}
 		l.line++
 		l.column = 1
 	}
@@ -903,7 +1159,12 @@ func (l *Lexer) scanBlockScalar(style, chomp byte, explicitIndent int, startLine
 	switch chomp {
 	case '-': // strip: no trailing newline at all
 	case '+': // keep: the last line's newline plus every trailing blank
-		if hasContent || pendingBlanks > 0 {
+		// The conditional newline terminates the CONTENT; with no content
+		// lines the trailing blanks ARE the content and the loop below
+		// already emits exactly them ("|+" over two blank lines yields "\n\n",
+		// not "\n\n\n" — matches yaml.v3). An unterminated final content
+		// line contributes no break (there is none to keep).
+		if hasContent && !lastUnterminated {
 			b.WriteByte('\n')
 		}
 		for k := 0; k < pendingBlanks; k++ {
@@ -911,7 +1172,9 @@ func (l *Lexer) scanBlockScalar(style, chomp byte, explicitIndent int, startLine
 		}
 		value = b.String()
 	default: // clip (YAML default): exactly one trailing newline
-		if hasContent {
+		// Clip preserves the final line break only when one exists: a final
+		// content line that runs into EOF without a break stays unbroken.
+		if hasContent && !lastUnterminated {
 			value = value + "\n"
 		}
 	}
@@ -982,6 +1245,53 @@ func (l *Lexer) scanQuotedString(quote byte) (string, error) {
 					Column:  l.column,
 					Message: "null byte escape (\\0) is not allowed in YAML values",
 				}
+			case 'u', 'U':
+				// \x is deliberately not processed alongside these: two hex
+				// digits collide with ordinary text too easily ("C:\x86"),
+				// and decoding them would silently rewrite values that rely
+				// on the verbatim contract below. \u/\U are wide enough that
+				// accidental collisions are unrealistic.
+				width := 4
+				if escaped == 'U' {
+					width = 8
+				}
+				r, n, ok := l.scanUnicodeEscape(width)
+				switch {
+				case ok && r == 0:
+					// SECURITY: same defense-in-depth as the \0 case above —
+					// a \u0000 spelling must not smuggle a null byte past it.
+					return "", &YAMLError{
+						Line:    l.line,
+						Column:  l.column,
+						Message: "unicode null escape (\\u0000) is not allowed in YAML values",
+					}
+				case ok:
+					buf.WriteRune(r)
+					l.pos += n - 1 // the escape letter is consumed by the shared advance below
+					l.column += n - 1
+				default:
+					// Not a well-formed Unicode escape (bad digits, lone
+					// surrogate, truncated at EOF): keep the text verbatim,
+					// matching the unknown-escape fallback. This is what
+					// keeps Windows paths intact — "C:\Users" has \U followed
+					// by non-hex text, fails the decode, and stays literal.
+					buf.WriteByte('\\')
+					buf.WriteByte(escaped)
+				}
+			case '\n', '\r':
+				// A backslash directly followed by a line break is the YAML
+				// escaped-line-break continuation. Folding it is unsupported
+				// (multi-line quoted scalars are, per the bare-newline guard
+				// below); routing it into the unknown-escape fallback wrote
+				// the raw backslash + newline into the value AND consumed the
+				// newline without incrementing l.line, permanently skewing
+				// every later token position. Error like the bare newline
+				// does — loud, not silent.
+				return "", &YAMLError{
+					Line:    l.line,
+					Column:  l.column,
+					Message: "unterminated string: a quoted scalar cannot span lines (an escaped line break is not a supported continuation)",
+				}
 			default:
 				// Unknown escape: keep the backslash instead of writing only
 				// the escaped character. Dropping it corrupted Windows paths
@@ -1014,6 +1324,73 @@ func (l *Lexer) scanQuotedString(quote byte) (string, error) {
 		Column:  l.column,
 		Message: "unterminated string",
 	}
+}
+
+// scanUnicodeEscape decodes a \uXXXX or \UXXXXXXXX escape sequence. l.pos
+// points at the escape letter; the hex digits follow. It returns the decoded
+// rune and the total byte count the escape occupies (letter + digits, plus
+// the second \uXXXX half of a valid surrogate pair). ok=false means the text
+// is not a well-formed Unicode escape — insufficient digits at EOF, a non-hex
+// digit, a lone surrogate, or an out-of-range \U value — and the caller keeps
+// the escape verbatim.
+func (l *Lexer) scanUnicodeEscape(width int) (r rune, size int, ok bool) {
+	if l.pos+width >= len(l.input) {
+		return 0, 0, false
+	}
+	v := uint32(0)
+	for k := 1; k <= width; k++ {
+		c := l.input[l.pos+k]
+		var d uint32
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint32(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint32(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint32(c-'A') + 10
+		default:
+			return 0, 0, false
+		}
+		v = v<<4 | d
+	}
+	size = 1 + width
+	if width == 8 {
+		if v > 0x10FFFF || (v >= 0xD800 && v <= 0xDFFF) {
+			return 0, 0, false
+		}
+		return rune(v), size, true
+	}
+	// \uXXXX: a high surrogate must pair with a following \uDC00-\uDFFF.
+	if v >= 0xD800 && v <= 0xDBFF {
+		base := l.pos + size
+		if base+6 > len(l.input) || l.input[base] != '\\' || l.input[base+1] != 'u' {
+			return 0, 0, false
+		}
+		lo := uint32(0)
+		for k := 2; k < 6; k++ {
+			c := l.input[base+k]
+			var d uint32
+			switch {
+			case c >= '0' && c <= '9':
+				d = uint32(c - '0')
+			case c >= 'a' && c <= 'f':
+				d = uint32(c-'a') + 10
+			case c >= 'A' && c <= 'F':
+				d = uint32(c-'A') + 10
+			default:
+				return 0, 0, false
+			}
+			lo = lo<<4 | d
+		}
+		if lo < 0xDC00 || lo > 0xDFFF {
+			return 0, 0, false
+		}
+		return rune(0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)), size + 6, true
+	}
+	if v >= 0xDC00 && v <= 0xDFFF {
+		return 0, 0, false // lone low surrogate
+	}
+	return rune(v), size, true
 }
 
 // scanComment scans a comment.

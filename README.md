@@ -1,7 +1,7 @@
-# Env - High-Performance Go Environment Variable Library
+# Env - Environment Variable Management for Go
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/cybergodev/env.svg)](https://pkg.go.dev/github.com/cybergodev/env)
-[![Go Version](https://img.shields.io/badge/Go-1.25+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Security Policy](https://img.shields.io/badge/security-policy-blue.svg)](docs/SECURITY.md)
 [![Thread Safe](https://img.shields.io/badge/thread%20safe-%E2%9C%93-brightgreen.svg)](docs/CONCURRENCY_SAFETY.md)
@@ -12,7 +12,7 @@
 
 ## 📋 Overview
 
-**Env** is a production-ready, zero-dependency, thread-safe Go library for environment variable management. It focuses on **security**, **concurrency**, and **developer experience**.
+**Env** is a zero-dependency, thread-safe Go library for environment variable management. It focuses on **security**, **concurrency**, and **developer experience**.
 
 ### ✨ Key Features
 
@@ -36,7 +36,7 @@
 go get github.com/cybergodev/env
 ```
 
-**Requirements:** Go 1.25+
+**Requirements:** Go 1.26+
 
 ---
 
@@ -164,8 +164,10 @@ Notes:
   rejected — `encoding/json` discards earlier occurrences, so the policy cannot
   be honored for it — while JSON documents without duplicates load unchanged.
   Under `DuplicateKeyError` (and for the FirstWins check), JSON duplicates are
-  found by a conservative pre-scan that compares raw key bytes; escape-equivalent
-  spellings of the same key are not detected.
+  found by a conservative pre-scan that compares keys after JSON escape
+  decoding (`a` and `a` are the same key), with `encoding/json`'s own
+  acceptance rules as the boundary: a spelling its decoder would reject is
+  out of scope.
 - **Flat-key collisions always error** (any policy): two different source paths
   that flatten to the same key (`a_b: 1` next to `a: {b: 2}`, a literal `a_0`
   next to an array `a`, or keys differing only in case) previously resolved
@@ -259,6 +261,60 @@ if err := env.ParseInto(&cfg); err != nil {
 }
 ```
 
+**Tag resolution chain** — `env:` → `yaml:` → `json:` → uppercased field
+name. Fields without an `env` tag reuse their yaml/json names, so the same
+struct feeds `encoding/json`, `gopkg.in/yaml.v3` and this library:
+
+```go
+type DB struct {
+    Host string `yaml:"host_name"`          // key host_name / HOST_NAME
+    Port int    `json:"port,omitempty"`     // json names work too; ,omitempty
+}                                            // drops zero values on marshal
+type Config struct {
+    DB     DB     `yaml:"database"`           // nests under database_host
+    Extras map[string]string `yaml:"-"`        // "-" skips at the first tag layer
+}
+
+// yaml `,inline` merges the nested struct into the parent key space:
+type Inline struct {
+    DB DB `yaml:",inline"`                    // keys become host_name, port
+}
+```
+
+Tag names are keys **verbatim** (case-insensitively matched on lookups);
+options after the first comma are ignored except yaml/json `,inline` and
+`,omitempty`. Struct mapping reports **all** field failures together as a
+`*TypeError` (check with `env.IsTypeError`) — every field is still populated,
+and individual field errors stay reachable via `errors.As`.
+
+### Streaming YAML
+
+```go
+// Decode a multi-document stream one document at a time (io.EOF at the end)
+dec, err := env.NewYAMLDecoder(strings.NewReader("a: 1\n---\nb: 2\n"))
+if err != nil {
+    log.Fatal(err)
+}
+defer dec.Close()
+for {
+    doc, err := dec.Decode() // or dec.DecodeInto(&cfg) to fill a struct per document
+    if errors.Is(err, io.EOF) {
+        break // end of stream
+    }
+    if err != nil {
+        log.Fatal(err) // document failed to parse or validate
+    }
+    fmt.Println(doc) // map[A:1]
+}
+
+// Encode one '---'-separated document per call; the output reloads through
+// UnmarshalYAMLDocuments
+enc := env.NewYAMLEncoder(w)
+if err := enc.Encode(map[string]string{"A": "1"}); err != nil {
+    log.Fatal(err)
+}
+```
+
 ### Loader API (Fine-grained Control)
 
 ```go
@@ -301,6 +357,10 @@ DEBUG=true
 MESSAGE="Hello World"
 SINGLE='Single quotes work too'
 
+# A doubled quote inside single quotes folds into one literal quote
+# (POSIX shell semantics, matching this library's YAML lexer)
+APOSTROPHE='it''s'                # it's
+
 # Variable expansion
 HOST=localhost
 URL=${HOST}:${PORT:-443}
@@ -322,6 +382,12 @@ env.GetInt("database.port")       // 5432
 env.GetSlice[int]("ports")        // [8080, 8081]
 // Also works: DATABASE_HOST, DATABASE_PORT
 ```
+
+> **Empty object keys are rejected.** An empty key (`{"": "v"}`) has no storable
+> flat name — at the document root the entry would silently vanish and a map
+> under it would merge its children into the root namespace — so both JSON and
+> inline flow collections reject empty keys at any depth with a parse error,
+> matching the YAML block parser.
 
 ### YAML (Auto-flattened)
 
@@ -355,6 +421,38 @@ ports: [8080, 8081]
 > flatten into prefixed/indexed keys (`k: {"a": 1}` → `K_A`); quote them to
 > keep the text as one string.
 
+> **Supported YAML subset.** This parser reads configuration into a flat
+> key–value space; it is not a general YAML engine. The differences that
+> matter:
+>
+> - **Sequences** work in both legal layouts — `list:` followed by `- a` at
+>   the key's own indent, and a dash at a nested key's deeper column —
+>   flattening to `LIST_0`, `NESTED_LIST_0`, …. A block-sequence dash may NOT
+>   start on the same line as its key (`key: - item`): real YAML rejects that
+>   layout, and so does this parser — put the dash on the next line.
+> - **Tabs may not indent.** YAML allows tab characters only as separation
+>   between tokens on a line (after `key:`, after a dash), never as
+>   indentation; a tab-indented content line is rejected instead of being
+>   nested by a width approximation that disagrees with every real YAML
+>   parser. Tabs inside block-scalar content are preserved verbatim.
+> - **`...` (document end)** is accepted. A **second `---` in one file is
+>   rejected** (one document per file); multi-document streams are parsed by
+>   `UnmarshalYAMLDocuments`, which returns one flattened map per document.
+> - **Anchors (`&a`), aliases (`*a`), and tags (`!!str`) are rejected** with
+>   an error naming the feature — the parser does not implement them, and
+>   silently storing the markers would corrupt values. Quote them (`'*a'`)
+>   when they are meant as literal text.
+> - **Invalid nesting is rejected**: an inline scalar value followed by a
+>   more-indented line (`key: v` then a deeper `sub: 1`) errors instead of
+>   silently hoisting the block and dropping the rest of the file.
+> - **Double-quoted escapes**: `\uXXXX` and `\UXXXXXXXX` are decoded
+>   (surrogate pairs supported); `\x` and unknown escapes stay verbatim, so
+>   Windows paths (`"C:\Users\x"`) survive; `\0` and `\u0000` are rejected.
+>   Quoted scalars are never type-coerced. **Unquoted number-like scalars
+>   are canonicalized** (`007` → `7`, `1.50` → `1.5`, `1e3` → `1000`) —
+>   quote such values or set `YAMLNumberAsString = false` to preserve the
+>   original text.
+
 ---
 
 ## 🔄 Serialization / Deserialization
@@ -378,7 +476,29 @@ env.UnmarshalInto(m, &config)               // Map to struct
 
 // String directly to struct
 env.UnmarshalStruct("PORT=8080\nDEBUG=true", &config, env.FormatEnv)
+
+// Multi-document YAML stream: one flattened map per document
+// ('---'-separated; '...' ends a document; empty documents are skipped)
+docs, _ := env.UnmarshalYAMLDocuments("a: 1\n---\nb: 2\n")
+docs, _ := env.UnmarshalYAMLDocumentsWithConfig(cfg, yamlStream)
+
+// Multi-document streams, one document per call
+dec, _ := env.NewYAMLDecoder(r)   // Decode / DecodeInto, io.EOF at the end
+enc := env.NewYAMLEncoder(w)      // Encode writes '---'-separated documents
 ```
+
+> File loading keeps the strict one-document rule: a second `---` in a
+> loaded file is an error, because environment variables have no document
+> dimension. Use `UnmarshalYAMLDocuments` for streams that legitimately
+> carry several documents.
+
+> **YAML output is nested.** `Marshal(…, FormatYAML)` re-nests underscore
+> keys into a hierarchy (`A_B` → `A:\n  B: …`), mirroring the JSON writer,
+> and emits multi-line values as literal blocks (`|`, `|-`, `|+`, with an
+> explicit `|2` indentation indicator when a content line starts with
+> whitespace). Every document stays loadable by this library: keys that
+> cannot nest safely (empty underscore segments) and nesting conflicts fall
+> back to their flat spelling at the top level.
 
 > **Marshal rejects keys the loader would reject.** Every emitted document
 > must be loadable by this library, so `Marshal` fails with `*MarshalError`
@@ -481,10 +601,19 @@ defer secret.Release()
 | `Length()` | Get value length without exposing it |
 | `Masked()` | Get masked representation for logging |
 | `Close()` | Zero memory, don't return to pool |
-| `Release()` | Zero memory and return to pool |
+| `Release()` | Zero memory and return to pool (see the pointer-lifetime caveat below) |
 | `IsClosed()` | Check if closed |
 | `IsMemoryLocked()` | Check if memory is protected from swap |
 | `MemoryLockError()` | Get error from memory locking attempt |
+| `MarshalJSON()` / `MarshalText()` | Redacted output — reflection-based serializers (`json.Marshal`, text encoders) never see the plaintext |
+
+> **`Release()` pointer-lifetime caveat.** `Release()` returns the zeroed object
+> to an internal pool for reuse. A pointer retained past its `Release` can be
+> handed out by a later `NewSecureValue`/`GetSecure` and re-initialized with a
+> *different* secret — reads through the stale pointer then return that other
+> value. Prefer `Close()` (zeroes without pooling) whenever a pointer's
+> lifetime cannot be guaranteed, and never share a SecureValue pointer beyond
+> the scope that owns its release. See [docs/SECURITY.md](docs/SECURITY.md).
 
 ---
 
@@ -592,10 +721,11 @@ api_key, apikey, access_key, secret_key, private_key,
 private, auth, session, cookie,
 encryption_key, signing_key, connection_string,
 database_url, db_password, ssn, credit_card,
-mnemonic, seed, recovery, wallet, service_account
+mnemonic, seed, recovery, wallet, service_account,
+authorization
 ```
 
-> **Note:** This is a representative subset. The full list contains 50 patterns.
+> **Note:** This is a representative subset. The full list contains 51 patterns.
 > Matching is case-insensitive; most patterns match as substrings (a key like
 > `MY_API_KEY` matches because it contains `API_KEY`), while four short tokens
 > (`AUTH`, `PAN`, `PWD`, `USERNAME`) match only at identifier boundaries, so
@@ -642,7 +772,7 @@ cfg.AllowedKeys    = []string{"PORT", "DEBUG"}  // Empty = allow all
 cfg.ForbiddenKeys  = []string{"PATH"}           // Block dangerous keys
 cfg.ValidateValues = true
 cfg.ValidateUTF8   = true
-cfg.KeyPattern     = nil                  // nil = DefaultKeyPattern
+cfg.KeyPattern     = nil                  // nil = built-in fast key check
 
 // === Security Limits (LimitsConfig) ===
 cfg.MaxFileSize       = 8 << 20   // 8 MB
@@ -746,7 +876,8 @@ if errors.As(err, &parseErr) {
 **Sentinel errors:** `ErrFileNotFound`, `ErrFileTooLarge`, `ErrLineTooLong`, `ErrInvalidKey`,
 `ErrForbiddenKey`, `ErrSecurityViolation`, `ErrInvalidValue`, `ErrMissingRequired`,
 `ErrMaxVariables`, `ErrExpansionDepth`, `ErrClosed`, `ErrInvalidConfig`,
-`ErrNotInitialized`, `ErrAlreadyInitialized`, `ErrDuplicateKey`, `ErrAuditFailed`
+`ErrNotInitialized`, `ErrAlreadyInitialized`, `ErrDuplicateKey`, `ErrAuditFailed`,
+`ErrValidateRequiredUnsupported`
 
 **Structured error types:** `ParseError` (file/line), `ValidationError`, `SecurityError`,
 `FileError`, `ExpansionError`, `JSONError`, `YAMLError`, `MarshalError` — check with
@@ -794,10 +925,15 @@ instance counterpart by design.
 | `Marshal(data, format?)` | Convert map/struct to format string |
 | `UnmarshalMap(string, format?)` | Parse format string to map |
 | `UnmarshalMapWithConfig(cfg, string, format?)` | One-shot parse with full Config semantics (policy, limits, validation) |
+| `UnmarshalYAMLDocuments(string)` | Parse a multi-document YAML stream (one flattened map per document) |
+| `UnmarshalYAMLDocumentsWithConfig(cfg, string)` | Multi-document parse with full Config semantics, applied per document |
 | `UnmarshalStruct(string, &struct, format?)` | Parse string to struct |
 | `UnmarshalStructWithConfig(cfg, string, &struct, format?)` | Parse to struct with full Config semantics |
 | `UnmarshalInto(map, &struct)` | Populate struct from map |
 | `MarshalStruct(struct)` | Convert struct to map |
+| `NewYAMLDecoder(r, cfg?)` | Read a multi-document YAML stream one `Decode`/`DecodeInto` at a time |
+| `NewYAMLEncoder(w)` | Write '---'-separated YAML documents, one `Encode` call each |
+| `IsTypeError(err)` | Check if a struct-mapping error is the aggregate `*TypeError` |
 | `IsMarshalError(err)` | Check if error is a marshal error |
 | `DefaultConfig()` | Safe default configuration |
 | `DevelopmentConfig()` | Relaxed limits + overwrite enabled |
@@ -808,7 +944,7 @@ instance counterpart by design.
 | `NewSecureValueStrict(string)` | Create SecureValue with error on lock failure |
 | `ResetDefaultLoader()` | Reset singleton for testing (returns error) |
 | `ClearBytes([]byte)` | Securely zero byte slice |
-| `ClearInternCache()` | Release the .env key-interning cache (between parse bursts) |
+| `ClearInternCache()` | Release the key-interning cache shared by .env and YAML key parsing (between parse bursts) |
 | `SetMemoryLockEnabled(bool)` | Enable/disable memory locking |
 | `IsMemoryLockEnabled()` | Check if memory locking is enabled |
 | `SetMemoryLockStrict(bool)` | Enable strict mode for lock failures |
@@ -884,7 +1020,8 @@ if sv.IsMemoryLocked() {
 
 **Requirements:**
 - **Unix**: Requires `CAP_IPC_LOCK` capability or root privileges
-- **Windows**: Requires `SE_LOCK_MEMORY_NAME` privilege
+- **Windows**: No special privilege; `VirtualLock` is bounded by the process's
+  minimum working-set size
 
 ---
 
@@ -924,15 +1061,21 @@ err := env.ForceRegisterParser(env.FormatEnv, customFactory)
 |:-------|:------|
 | **Sharded Concurrency** | 32 shards for parallel access |
 | **Memory Pooling** | Reusable SecureValue, Builder, Scanner pools |
-| **Zero Allocations** | Fast path for simple key lookups |
-| **Benchmarks** | Run `go test -bench=. -benchmem` |
+| **Key Interning** | Bounded cache deduplicates keys across .env/YAML parses (`ClearInternCache` releases it) |
+| **Benchmarks** | Run `go test -bench=. -benchmem` — verify cost on your own workload |
 
 ---
 
 ## 📁 Examples
 
-See the [examples](examples) directory for complete, runnable example programs.
-Each example is a self-contained program in its own directory.
+See the [examples](examples) directory for complete, runnable example programs,
+one directory per topic. The programs load shared data files from
+[`examples/data/`](examples/data/) via repository-root-relative paths, so run
+them from the repository root:
+
+```bash
+go run ./examples/01_quickstart
+```
 
 | Example | Description |
 |:--------|:------------|
@@ -949,6 +1092,7 @@ Each example is a self-contained program in its own directory.
 | [11_advanced](examples/11_advanced/) | Variable expansion (incl. file-only scope), multiple file override, prefix filter, global loader control |
 | [12_extensibility](examples/12_extensibility/) | Custom parser registration (`RegisterParser`), interface-based consumption (`EnvGetter`), custom components |
 | [13_customization](examples/13_customization/) | Custom `Validator`/`Expander`/`FileSystem`, fail-closed audit (`ErrAuditFailed`), custom `Marshaler`/`Unmarshaler`, brace operators |
+| [14_yaml_streaming](examples/14_yaml_streaming/) | Multi-document YAML: `UnmarshalYAMLDocuments` one-shot parse, `YAMLDecoder` lazy streaming, `YAMLEncoder` write + round trip |
 
 Shared data files for the examples live in [`examples/data/`](examples/data/).
 

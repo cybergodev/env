@@ -127,27 +127,149 @@ func NewYAMLParserWithPolicy(tokens []Token, maxDepth int, dupPolicy DuplicateKe
 	}
 }
 
-// Parse parses the tokens and returns the root value.
+// Parse parses the tokens and returns the root value of the first document.
+// The stream must contain exactly one document: a second '---' separator or
+// content left over after the document's end is a hard error — silently
+// returning a fraction of the file is worse than failing. Use ParseDocuments
+// for multi-document streams.
 func (p *Parser) Parse() (*Value, error) {
-	return p.parseDocument(0)
+	root, err := p.parseOneDocument()
+	if err != nil {
+		return nil, err
+	}
+	if root == nil {
+		// Empty input (or only separators/comments): the historical result
+		// is an empty root map, not a "no document" error.
+		return NewMapValue(1, 1), nil
+	}
+
+	// Single-document epilogue: only the '...' end marker, trailing comment
+	// lines, and EOF may follow the root mapping. A second '---' names the
+	// multi-document restriction; any leftover key/scalar means the document
+	// structure was not fully consumed and the load would hold a fraction of
+	// the file — fail loudly instead.
+	for {
+		p.skipNewlines()
+		for p.current().Type == TokenComment {
+			p.advance()
+			p.skipNewlines()
+		}
+		if p.isEOF() {
+			return root, nil
+		}
+		switch p.current().Type {
+		case TokenDocumentEnd:
+			p.advance()
+		case TokenDocumentStart:
+			return nil, &YAMLError{
+				Line:    p.current().Line,
+				Column:  p.current().Column,
+				Message: "multiple YAML documents are not supported; load one document per file (found a second '---' separator)",
+			}
+		default:
+			tok := p.current()
+			return nil, &YAMLError{
+				Line:   tok.Line,
+				Column: tok.Column,
+				Message: "content is not part of any mapping entry (expected 'key: value', '...', " +
+					"or end of document)",
+			}
+		}
+	}
 }
 
-// parseDocument parses a YAML document.
-func (p *Parser) parseDocument(depth int) (*Value, error) {
-	if depth >= p.maxDepth {
+// ParseDocuments parses every document in the stream and returns them in
+// order. Documents are '---'-separated; '...' ends a document, and empty
+// documents (adjacent separators, or nothing before EOF) are skipped, so a
+// stream of only separators and comments yields no values. The caller MUST
+// call ReleaseValue on every returned value when done.
+func (p *Parser) ParseDocuments() ([]*Value, error) {
+	var docs []*Value
+	for {
+		root, err := p.nextDocument()
+		if err != nil {
+			return nil, err
+		}
+		if root == nil {
+			return docs, nil
+		}
+		docs = append(docs, root)
+	}
+}
+
+// nextDocument parses the next document from the stream and consumes its
+// trailing boundary: EOF ends the stream, '...' ends the current document,
+// and a '---' separator opens the next one (the next call's prelude consumes
+// it). Content that is none of those — a stray key the root mapping did not
+// consume — is a hard error. It returns a nil Value at stream end; the
+// caller MUST call ReleaseValue on the returned tree when done. Shared by
+// ParseDocuments and the streaming YAMLDocumentStream.
+func (p *Parser) nextDocument() (*Value, error) {
+	root, err := p.parseOneDocument()
+	if err != nil {
+		return nil, err
+	}
+	if root == nil {
+		return nil, nil
+	}
+
+	p.skipNewlines()
+	for p.current().Type == TokenComment {
+		p.advance()
+		p.skipNewlines()
+	}
+	switch {
+	case p.isEOF():
+	case p.current().Type == TokenDocumentEnd:
+		p.advance()
+	case p.current().Type == TokenDocumentStart:
+		// consumed by the next call's prelude
+	default:
+		tok := p.current()
+		return nil, &YAMLError{
+			Line:   tok.Line,
+			Column: tok.Column,
+			Message: "content is not part of any mapping entry (expected '---', '...', " +
+				"or end of document)",
+		}
+	}
+	return root, nil
+}
+
+// skipDocumentPrelude consumes separator markers, newlines, and comment-only
+// lines in any order. It reports whether document content follows.
+func (p *Parser) skipDocumentPrelude() bool {
+	for !p.isEOF() {
+		switch p.current().Type {
+		case TokenDocumentStart, TokenDocumentEnd:
+			p.advance()
+		case TokenNewline:
+			p.skipNewlines()
+		case TokenComment:
+			p.advance()
+			p.skipNewlines()
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// parseOneDocument parses the next document from the stream. It returns a
+// nil Value when the stream holds no more document content (only separators,
+// comments, or nothing); boundary tokens are left in place for the caller to
+// classify.
+func (p *Parser) parseOneDocument() (*Value, error) {
+	// Depth guard for directly-constructed parsers (NewYAMLParserWithPolicy
+	// normalizes non-positive values, so constructor callers never hit this).
+	if p.maxDepth <= 0 {
 		return nil, &YAMLError{
 			Message: fmt.Sprintf("maximum nesting depth exceeded (%d)", p.maxDepth),
 		}
 	}
 
-	// Skip document start markers
-	p.skipDocumentStarts()
-
-	// Skip leading newlines
-	p.skipNewlines()
-
-	if p.isEOF() {
-		return NewMapValue(1, 1), nil
+	if !p.skipDocumentPrelude() {
+		return nil, nil
 	}
 
 	// A root-level sequence ("- a\n- b") is not a mapping: parseMap would
@@ -164,43 +286,53 @@ func (p *Parser) parseDocument(depth int) (*Value, error) {
 		}
 	}
 
-	// Parse root level
-	root, err := p.parseMap(depth, 0)
-	if err != nil {
-		return nil, err
-	}
-
-	// GEN-001: a '---' separator after the first document previously broke
-	// the map loop and every later document was dropped silently — the load
-	// reported success while holding a fraction of the file. Fail loudly
-	// instead, mirroring the explicit root-sequence rejection above.
-	if p.current().Type == TokenDocumentStart {
-		return nil, &YAMLError{
-			Line:    p.current().Line,
-			Column:  p.current().Column,
-			Message: "multiple YAML documents are not supported; load one document per file (found a second '---' separator)",
-		}
-	}
-
-	return root, nil
+	return p.parseMap(0, 0)
 }
 
 // parseMap parses a YAML map.
 func (p *Parser) parseMap(depth, expectedIndent int) (*Value, error) {
 	var root *Value
 	if depth == 0 {
-		// Root document map: pre-size from the token count (~3 tokens per
-		// entry: newline, key, value) so large flat documents don't pay for
-		// repeated map growth. The hint is clamped to HardMaxVariables: a
-		// deeply nested document can hold up to HardMaxYAMLTokens tokens
-		// under a handful of root keys, and the flattened key count the
-		// loader accepts is bounded by MaxVariables anyway. Nested maps keep
-		// the small default — depth 0 is reachable only from parseDocument.
-		root = newMapValueCap(p.currentLine(), p.currentColumn(),
-			min(len(p.tokens)/3, HardMaxVariables))
+		// Root document map: pre-size from ROOT-KEY EVIDENCE (TokenKey tokens
+		// at indent level 0 — the exact entry count for flat documents, so
+		// they keep the growth-free path) instead of the total token count:
+		// a deeply nested document can hold HardMaxYAMLTokens tokens under a
+		// handful of root keys, and a token-proportional hint over-allocated
+		// exactly those documents, whose near-empty root then retained its
+		// oversized backing in the value pool across parses.
+		//
+		// The scan is bounded to THIS document (from p.pos to the next
+		// document separator): a document's root keys cannot follow its own
+		// separator, and the whole-stream scan made multi-document parsing
+		// quadratic — every document's parseMap re-walked every token in
+		// the stream, and the cross-document count inflated each root map's
+		// allocation past the pool-retention gate's len proxy.
+		rootKeys := 0
+		for i := p.pos; i < len(p.tokens); i++ {
+			t := p.tokens[i]
+			if t.Type == TokenDocumentStart || t.Type == TokenDocumentEnd {
+				break
+			}
+			if t.Type == TokenKey && t.Indent == 0 {
+				rootKeys++
+			}
+		}
+		root = newMapValueCap(p.currentLine(), p.currentColumn(), rootKeys)
 	} else {
 		root = NewMapValue(p.currentLine(), p.currentColumn())
 	}
+
+	// lastInlineScalar tracks whether the most recent mapping entry took its
+	// value from an inline TokenValue (same line as the key); lastKeyColumn
+	// holds that key's own column. The loop-top indent guard uses both: an
+	// indent whose following content sits STRICTLY deeper than the key is
+	// invalid YAML (a scalar has no nested block) that previously hoisted the
+	// block one level up and silently dropped every sibling after its dedent.
+	// An indent whose content sits at the KEY'S OWN column is the legitimate
+	// shape of sequence-item maps ("- name: x" puts the item map's keys deeper
+	// than the dash but level with each other) and keeps the old path.
+	lastInlineScalar := false
+	lastKeyColumn := 0
 
 	for !p.isEOF() {
 		// Skip newlines
@@ -212,6 +344,12 @@ func (p *Parser) parseMap(depth, expectedIndent int) (*Value, error) {
 
 		// Check for document start
 		if p.current().Type == TokenDocumentStart {
+			break
+		}
+
+		// Check for document end marker (left unconsumed; the caller's
+		// epilogue or ParseDocuments consumes it at the boundary).
+		if p.current().Type == TokenDocumentEnd {
 			break
 		}
 
@@ -230,6 +368,20 @@ func (p *Parser) parseMap(depth, expectedIndent int) (*Value, error) {
 
 		// Skip indents
 		if p.current().Type == TokenIndent {
+			// Only a real content token (a nested mapping key) triggers the
+			// guard: the EOF-path dedent carries the trailing indent run's
+			// width in Column and would otherwise reject a valid document
+			// like "a: 1\n   " (same type check as parseArray's guard).
+			if lastInlineScalar && p.pos+1 < len(p.tokens) &&
+				p.tokens[p.pos+1].Type == TokenKey &&
+				p.tokens[p.pos+1].Column > lastKeyColumn {
+				return nil, &YAMLError{
+					Line:   p.current().Line,
+					Column: p.current().Column,
+					Message: "a mapping entry with an inline scalar value cannot be followed by a more-indented line " +
+						"(invalid YAML nesting)",
+				}
+			}
 			p.advance()
 			continue
 		}
@@ -240,6 +392,11 @@ func (p *Parser) parseMap(depth, expectedIndent int) (*Value, error) {
 			keyLine := p.current().Line
 			keyColumn := p.current().Column
 			p.advance()
+
+			// The value forms below decide both; the loop-top indent guard
+			// consumes them.
+			lastInlineScalar = false
+			lastKeyColumn = keyColumn
 
 			// An empty key ("": v, or a fragment left by a line that lost its
 			// own key) would be stored under an empty name and then rejected
@@ -273,18 +430,33 @@ func (p *Parser) parseMap(depth, expectedIndent int) (*Value, error) {
 				value, err = p.parseNestedValue(depth+1, currentIndent+1)
 			} else if p.current().Type == TokenValue {
 				value = p.scalarFromToken()
+				lastInlineScalar = true
 			} else if p.current().Type == TokenComment {
 				// Comment line(s) directly after the colon. A nested block
 				// may still follow after the newline and any further comment
 				// lines (see consumeCommentsAfterKey).
-				if p.consumeCommentsAfterKey() {
+				switch p.consumeCommentsAfterKey() {
+				case afterKeyIndent:
 					value, err = p.parseNestedValue(depth+1, currentIndent+1)
-				} else {
+				case afterKeyDash:
+					// Same-column sequence layout: the dash sits at the key's
+					// own column, so no Indent token separates it — route the
+					// array at the key's own indent, exactly like the direct
+					// TokenDash branch below.
+					value, err = p.parseArray(depth+1, currentIndent)
+				default:
 					value = NewScalarValue("", p.currentLine(), p.currentColumn())
 				}
 			} else if p.current().Type == TokenDash {
-				// Array as value
-				value, err = p.parseArray(depth+1, currentIndent+1)
+				// Sequence as value. A dash in the same column as its key is
+				// one of YAML's two legal sequence layouts — "m:\n- a" at the
+				// key's own indent and "outer:\n  m:\n  - a" at the nested
+				// key's deeper column — so the array starts at currentIndent,
+				// not currentIndent+1. The +1 form rejected both layouts
+				// whenever no Indent token separated the key from the dash
+				// ("sequence item not allowed in mapping context" on the most
+				// common list forms).
+				value, err = p.parseArray(depth+1, currentIndent)
 			} else if p.current().Type == TokenKey {
 				// A key after a newline is the next sibling entry: the value
 				// here is empty ("key:" followed by "other: v"). The token is
@@ -374,22 +546,34 @@ func (p *Parser) parseMap(depth, expectedIndent int) (*Value, error) {
 	return root, nil
 }
 
+// afterKeyComments names what follows the comment lines after a key's colon.
+type afterKeyComments int
+
+const (
+	// afterKeyNone: no nested block follows the comments — the key's value is empty.
+	afterKeyNone afterKeyComments = iota
+	// afterKeyIndent: a nested block follows; its opening Indent token has
+	// been consumed and the caller parses at currentIndent+1.
+	afterKeyIndent
+	// afterKeyDash: a dash sits at the key's own column (no Indent token is
+	// emitted for it); the caller parses an array at the key's own indent.
+	afterKeyDash
+)
+
 // consumeCommentsAfterKey advances past the comment lines that may follow a
-// key's colon (e.g. "key: # comment"). It reports whether a nested block was
-// found after the comments, in which case the block's opening Indent token
-// has been consumed and the caller should parse the nested value.
+// key's colon (e.g. "key: # comment") and reports what structure follows.
 //
 // This is the single implementation of the comment/newline/nested sequencing
 // rules for values after a key. parseMap's early skipNewlines (run right
 // after the key) already consumes a bare "key:\n  nested" sequence, so this
 // helper only fires for comments — the former TokenNewline branch in the
 // value chain was unreachable after that skip and has been removed.
-func (p *Parser) consumeCommentsAfterKey() bool {
+func (p *Parser) consumeCommentsAfterKey() afterKeyComments {
 	for p.current().Type == TokenComment {
 		p.advance()
 	}
 	if p.current().Type != TokenNewline {
-		return false
+		return afterKeyNone
 	}
 	p.skipNewlines()
 	for p.current().Type == TokenComment {
@@ -398,9 +582,18 @@ func (p *Parser) consumeCommentsAfterKey() bool {
 	}
 	if p.current().Type == TokenIndent {
 		p.advance()
-		return true
+		return afterKeyIndent
 	}
-	return false
+	if p.current().Type == TokenDash {
+		// Same-column sequence layout ("key: # c\n- a"): the dash shares the
+		// key's column, so the newline handler emitted no Indent token.
+		// Previously the dash fell through to "no nested block" and the loop
+		// then failed the whole document with a misleading "sequence item not
+		// allowed in mapping context". Leave the dash in place; the caller
+		// routes it exactly like the direct TokenDash branch.
+		return afterKeyDash
+	}
+	return afterKeyNone
 }
 
 // parseNestedValue parses a nested value (could be map, array, or scalar).
@@ -464,6 +657,11 @@ func (p *Parser) parseArray(depth, expectedIndent int) (*Value, error) {
 
 	root := NewArrayValue(p.currentLine(), p.currentColumn())
 
+	// lastInlineItem tracks whether the most recent sequence item was an
+	// inline scalar; the loop-top indent guard uses it below (see the branch
+	// comment).
+	lastInlineItem := false
+
 	for !p.isEOF() {
 		p.skipNewlines()
 
@@ -473,6 +671,12 @@ func (p *Parser) parseArray(depth, expectedIndent int) (*Value, error) {
 
 		// Check for document start
 		if p.current().Type == TokenDocumentStart {
+			break
+		}
+
+		// Check for document end marker (left unconsumed; the caller's
+		// boundary handling consumes it).
+		if p.current().Type == TokenDocumentEnd {
 			break
 		}
 
@@ -490,6 +694,20 @@ func (p *Parser) parseArray(depth, expectedIndent int) (*Value, error) {
 
 		// Skip indents
 		if p.current().Type == TokenIndent {
+			if lastInlineItem && p.pos+1 < len(p.tokens) && p.tokens[p.pos+1].Type == TokenKey {
+				// A scalar sequence item followed by a MORE-indented mapping
+				// line is invalid YAML (the key has no place in the array):
+				// the loop used to skip the indent, the key then broke the
+				// array, and the entry was hoisted into the parent mapping
+				// silently. A deeper DASH keeps the old lenient path (it is
+				// read as a nested sequence), hence the lookahead probe.
+				return nil, &YAMLError{
+					Line:   p.current().Line,
+					Column: p.current().Column,
+					Message: "a sequence item with an inline scalar value cannot be followed by a more-indented mapping line " +
+						"(invalid YAML nesting)",
+				}
+			}
 			p.advance()
 			continue
 		}
@@ -498,15 +716,33 @@ func (p *Parser) parseArray(depth, expectedIndent int) (*Value, error) {
 		if p.current().Type == TokenDash {
 			p.advance()
 
+			// Reset per item; the inline-scalar form sets it below.
+			lastInlineItem = false
+
+			// A same-line comment after the dash carries no item value; skip
+			// it so it does not fall into the unknown-token fallback below
+			// (which would silently emit an empty item).
+			for p.current().Type == TokenComment {
+				p.advance()
+			}
+
 			var value *Value
 			var err error
 
 			if p.isEOF() {
 				value = NewScalarValue("", p.currentLine(), p.currentColumn())
 			} else if p.current().Type == TokenNewline {
-				// Multi-line array item
+				// Multi-line array item. Comment-only lines between the dash
+				// and its item emit no Indent token (the lexer never pushes
+				// indent for them), so the comments must be skipped before the
+				// Indent check — otherwise the item silently empties and the
+				// following keys hoist into the parent mapping.
 				p.advance()
 				p.skipNewlines()
+				for p.current().Type == TokenComment {
+					p.advance()
+					p.skipNewlines()
+				}
 				if p.current().Type == TokenIndent {
 					p.advance()
 					value, err = p.parseNestedValue(depth+1, currentIndent+1)
@@ -518,6 +754,7 @@ func (p *Parser) parseArray(depth, expectedIndent int) (*Value, error) {
 				value, err = p.parseNestedValue(depth+1, currentIndent+1)
 			} else if p.current().Type == TokenValue {
 				value = p.scalarFromToken()
+				lastInlineItem = true
 			} else if p.current().Type == TokenKey {
 				// Map as array item (KEY at same indent level as DASH)
 				value, err = p.parseMap(depth+1, currentIndent)
@@ -611,13 +848,6 @@ func (p *Parser) skipNewlines() {
 	}
 }
 
-// skipDocumentStarts skips document start markers.
-func (p *Parser) skipDocumentStarts() {
-	for !p.isEOF() && p.current().Type == TokenDocumentStart {
-		p.advance()
-	}
-}
-
 // maxPooledValueChildren bounds the container a pooled Value node may retain
 // after ReleaseValue. Re-making the per-node map was a measurable share of
 // YAML parse allocations (every map/array node allocated a fresh container on
@@ -679,27 +909,97 @@ func ParseYAML(data []byte, maxDepth int) (*Value, error) {
 // ParseYAMLWithPolicy parses YAML input with an explicit duplicate-key
 // policy (see DuplicateKeyPolicy). Release rules match ParseYAML.
 func ParseYAMLWithPolicy(data []byte, maxDepth int, dupPolicy DuplicateKeyPolicy) (*Value, error) {
-	// Lex directly over the caller's buffer (no full-file copy): every token
-	// value is copied out as an independent string during tokenization, and
-	// the Value tree holds only those copies, so aliasing data is safe for
-	// the duration of this call.
-	lexer := newYAMLLexer(data)
-	// Seed tokenization with a pooled token slice — the largest per-parse
-	// allocation (see tokenSlicePool).
-	tokensPtr := getTokenSlice()
-	tokens, err := lexer.tokenizeInto(*tokensPtr)
-	*tokensPtr = tokens // tokenizeInto may reallocate; pool the final slice
-	lexer.release()
+	tokens, release, err := tokenizeYAML(data)
 	if err != nil {
-		putTokenSlice(tokensPtr)
 		return nil, err
 	}
-
 	parser := NewYAMLParserWithPolicy(tokens, maxDepth, dupPolicy)
 	value, perr := parser.Parse()
-	putTokenSlice(tokensPtr)
+	release()
 	if perr != nil {
 		return nil, perr
 	}
 	return value, nil
+}
+
+// ParseYAMLDocuments parses every document in a multi-document stream and
+// returns the trees in document order. Empty documents are skipped. The
+// caller MUST call ReleaseValue on every returned value when done to return
+// nodes to the pool and prevent memory growth.
+func ParseYAMLDocuments(data []byte, maxDepth int, dupPolicy DuplicateKeyPolicy) ([]*Value, error) {
+	tokens, release, err := tokenizeYAML(data)
+	if err != nil {
+		return nil, err
+	}
+	parser := NewYAMLParserWithPolicy(tokens, maxDepth, dupPolicy)
+	values, perr := parser.ParseDocuments()
+	release()
+	if perr != nil {
+		return nil, perr
+	}
+	return values, nil
+}
+
+// YAMLDocumentStream yields a multi-document stream one document at a time.
+// The token stream is built once up front (the caller's size checks bound
+// it); Next parses lazily, so each document's tree exists only until the
+// caller releases it.
+type YAMLDocumentStream struct {
+	parser  *Parser
+	release func()
+	closed  bool
+}
+
+// NewYAMLDocumentStream tokenizes data and returns a lazy document stream.
+// Release must be called exactly once when done — it recycles the pooled
+// token slice, after which Next reports the stream as ended.
+func NewYAMLDocumentStream(data []byte, maxDepth int, dupPolicy DuplicateKeyPolicy) (*YAMLDocumentStream, error) {
+	tokens, release, err := tokenizeYAML(data)
+	if err != nil {
+		return nil, err
+	}
+	return &YAMLDocumentStream{
+		parser:  NewYAMLParserWithPolicy(tokens, maxDepth, dupPolicy),
+		release: release,
+	}, nil
+}
+
+// Next returns the next document tree, or a nil Value at stream end. The
+// caller MUST call ReleaseValue on the returned tree when done.
+func (s *YAMLDocumentStream) Next() (*Value, error) {
+	if s.closed {
+		return nil, nil
+	}
+	return s.parser.nextDocument()
+}
+
+// Release recycles the stream's pooled token slice. Trees previously
+// returned by Next must already have been released by the caller. Idempotent.
+func (s *YAMLDocumentStream) Release() {
+	if s.closed {
+		return
+	}
+	s.closed = true
+	s.release()
+}
+
+// tokenizeYAML tokenizes data with a pooled lexer and a pooled token slice.
+// Lex runs directly over the caller's buffer (no full-file copy): every
+// token value is copied out as an independent string during tokenization, so
+// aliasing data is safe for the duration of the call. The returned release
+// func recycles the token slice and must be called exactly once, after
+// parsing; tokens must not be retained past it.
+func tokenizeYAML(data []byte) (tokens []Token, release func(), err error) {
+	lexer := newYAMLLexer(data)
+	// Seed tokenization with a pooled token slice — the largest per-parse
+	// allocation (see tokenSlicePool).
+	tokensPtr := getTokenSlice()
+	tokens, err = lexer.tokenizeInto(*tokensPtr)
+	*tokensPtr = tokens // tokenizeInto may reallocate; pool the final slice
+	lexer.release()
+	if err != nil {
+		putTokenSlice(tokensPtr)
+		return nil, nil, err
+	}
+	return tokens, func() { putTokenSlice(tokensPtr) }, nil
 }

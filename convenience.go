@@ -218,14 +218,11 @@ func Set(key, value string) error {
 //	ports := env.GetSlice[int]("PORTS")
 //	hosts := env.GetSlice[string]("HOSTS", []string{"localhost"})
 func GetSlice[T sliceElement](key string, defaultValue ...[]T) []T {
-	loader, err := getDefaultLoader()
-	if err != nil {
-		if len(defaultValue) > 0 {
-			return defaultValue[0]
-		}
-		return nil
-	}
-	return GetSliceFrom[T](loader, key, defaultValue...)
+	// withLoader centralizes the uninitialized-default policy shared by the
+	// other package-level getters.
+	return withLoader(func(l *Loader) []T {
+		return GetSliceFrom[T](l, key, defaultValue...)
+	}, firstOrZero(defaultValue...))
 }
 
 // Keys returns all keys from the default loader.
@@ -360,6 +357,8 @@ func Validate() error {
 // stays false); Overload is the same preset with OverwriteExisting = true.
 //
 // Returns ErrAlreadyInitialized if the default loader has already been initialized.
+// On ErrAlreadyInitialized the attempted init may already have applied the
+// files to the process environment — treat it as "default loader unchanged".
 //
 // Example:
 //
@@ -407,6 +406,8 @@ func Load(filenames ...string) error {
 //
 // Returns ErrAlreadyInitialized if the default loader has already been
 // initialized — Load, Overload and LoadWithConfig share one default loader.
+// On ErrAlreadyInitialized the attempted init may already have applied the
+// files to the process environment — treat it as "default loader unchanged".
 //
 // Example:
 //
@@ -440,6 +441,8 @@ func Overload(filenames ...string) error {
 // initialize the same shared default loader.
 //
 // Returns ErrAlreadyInitialized if the default loader has already been initialized.
+// On ErrAlreadyInitialized the attempted init may already have applied the
+// files to the process environment — treat it as "default loader unchanged".
 //
 // Example:
 //

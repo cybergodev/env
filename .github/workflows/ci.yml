@@ -83,8 +83,8 @@ jobs:
       # YAML lexer/parser and both flatteners under continuous fuzz coverage.
       # One target per invocation: Go runs only the single -fuzz target named.
       - name: Fuzz .env parser
-        run: go test -run=^$ -fuzz=FuzzParseEnv -fuzztime=30s ./...
+        run: go test -run=^$ -fuzz=FuzzParseEnv -fuzztime=30s .
       - name: Fuzz JSON parser
-        run: go test -run=^$ -fuzz=FuzzParseJSON -fuzztime=30s ./...
+        run: go test -run=^$ -fuzz=FuzzParseJSON -fuzztime=30s .
       - name: Fuzz YAML parser
-        run: go test -run=^$ -fuzz=FuzzParseYAML -fuzztime=30s ./...
+        run: go test -run=^$ -fuzz=FuzzParseYAML -fuzztime=30s .

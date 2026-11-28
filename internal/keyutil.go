@@ -415,14 +415,17 @@ func EqualFoldASCII(a, b string) bool {
 // removed, and backslash escapes (\" and \\) are unfolded. It is the
 // parse-side counterpart of the quoting valueToString applies to
 // string-slice elements containing ',' or '"' — together they make such
-// elements survive a Marshal→Unmarshal round trip. A plain element splits
-// exactly like strings.Split(s, ","). It additionally reports, per element,
-// whether it was wrapped in grouping quotes; callers that trim elements
-// must trim only the unquoted ones: trimming quoted elements silently
-// strips the significant leading/trailing whitespace the quotes exist to
-// preserve. Both list consumers (setSliceValue for struct mapping, the
-// root package's parseCommaSeparated for GetSlice) follow this rule so the
-// two read paths agree on the same input.
+// elements survive a Marshal→Unmarshal round trip. An unquoted element's
+// LEADING separator gap is dropped ("a, ,b" yields an empty middle element,
+// not " "), while its trailing whitespace is left in place for the
+// caller's unquoted-only trim — so end-to-end output matches
+// strings.Split(s, ",") with unquoted parts TrimSpace'd. It additionally
+// reports, per element, whether it was wrapped in grouping quotes; callers
+// that trim elements must trim only the unquoted ones: trimming quoted
+// elements silently strips the significant leading/trailing whitespace the
+// quotes exist to preserve. Both list consumers (setSliceValue for struct
+// mapping, the root package's parseCommaSeparated for GetSlice) follow this
+// rule so the two read paths agree on the same input.
 //
 // For quoted elements, whitespace OUTSIDE the quotes is separator gap, not
 // content: the gap between a comma and the opening quote (and between the

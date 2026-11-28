@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -157,10 +158,14 @@ func TestSecureValuePool(t *testing.T) {
 	}
 
 	// A released SecureValue is returned to the underlying sync.Pool, so the
-	// next allocation must hand back the same object (pointer identity). sync.Pool
-	// may evict under GC pressure, so require reuse on at least one of several
-	// tight alloc/free rounds rather than every one — but a healthy pool reuses
-	// reliably.
+	// next allocation must hand back the same object (pointer identity).
+	// GC isolation: sync.Pool drops its contents on every GC cycle, so an
+	// unlucky collection between rounds trips the reuse assertion even though
+	// the pool is healthy (observed under -race with the full test binary's
+	// allocation profile). Freeze GC for the tight loop; with eviction ruled
+	// out, every round must reuse.
+	oldGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(oldGC)
 	reused := 0
 	for range 5 {
 		first := NewSecureValue("a")
@@ -672,7 +677,8 @@ func TestSensitiveHelpersWiring(t *testing.T) {
 		// MaskKey -> internal.MaskKey: fixed token with no key content (SEC-005).
 		{"MaskKey hides the key spelling", MaskKey("API_KEY"), "[MASKED]"},
 
-		// MaskSensitiveInString -> internal.MaskInString (SEC-04 posture)
+		// MaskSensitiveInString -> internal.MaskInString (SEC-04 posture;
+		// authoritative pattern matrix: internal TestSEC04_MaskInStringSanitizesPatterns)
 		{"MaskSensitiveInString masks secret pair", MaskSensitiveInString("password=hunter2"), "password=[MASKED]"},
 		{"MaskSensitiveInString truncates to 47 chars", MaskSensitiveInString(strings.Repeat("a", 60)), strings.Repeat("a", 47) + "..."},
 
@@ -827,10 +833,15 @@ func TestComponentFactory_Nil(t *testing.T) {
 	})
 }
 
-// TestLoader_NilMethodCalls tests nil Loader method calls.
+// TestLoader_NilMethodCalls tests nil Loader method calls: the shared
+// unusable-Loader matrix (nil-receiver guards) plus the typed accessors
+// unique to this construction.
 func TestLoader_NilMethodCalls(t *testing.T) {
+	var l *Loader
+
+	assertUnusableLoader(t, l, "nil Loader")
+
 	t.Run("Config nil", func(t *testing.T) {
-		var l *Loader
 		cfg := l.Config()
 		if cfg.MaxVariables != 0 {
 			t.Errorf("nil Config() = %+v, want zero Config", cfg)
@@ -838,30 +849,8 @@ func TestLoader_NilMethodCalls(t *testing.T) {
 	})
 
 	t.Run("ParseInto nil", func(t *testing.T) {
-		var l *Loader
 		if err := l.ParseInto(nil); err != ErrClosed {
 			t.Errorf("nil ParseInto() = %v, want ErrClosed", err)
-		}
-	})
-
-	t.Run("Validate nil", func(t *testing.T) {
-		var l *Loader
-		if err := l.Validate(); err != ErrClosed {
-			t.Errorf("nil Validate() = %v, want ErrClosed", err)
-		}
-	})
-
-	t.Run("GetSecure nil", func(t *testing.T) {
-		var l *Loader
-		if sv := l.GetSecure("KEY"); sv != nil {
-			t.Errorf("nil GetSecure() = %v, want nil", sv)
-		}
-	})
-
-	t.Run("GetString nil", func(t *testing.T) {
-		var l *Loader
-		if v := l.GetString("KEY", "default"); v != "default" {
-			t.Errorf("nil GetString() = %q, want default", v)
 		}
 	})
 
@@ -869,13 +858,11 @@ func TestLoader_NilMethodCalls(t *testing.T) {
 	// loader return the caller's default (or the zero value) before any
 	// lookup is attempted.
 	t.Run("GetInt nil returns default", func(t *testing.T) {
-		var l *Loader
 		if v := l.GetInt("KEY", 7); v != 7 {
 			t.Errorf("nil GetInt() = %v, want 7", v)
 		}
 	})
 	t.Run("GetDuration nil returns zero", func(t *testing.T) {
-		var l *Loader
 		if v := l.GetDuration("KEY"); v != 0 {
 			t.Errorf("nil GetDuration() = %v, want 0", v)
 		}
@@ -885,7 +872,7 @@ func TestLoader_NilMethodCalls(t *testing.T) {
 // (TestNewCloseableChannelHandler and TestBuildValidatorAdapter_CustomValidator
 // were removed: construction + Close of the closeable channel handler is
 // pinned by TestCloseableChannelHandler_DroppedEvents in
-// audit_failclosed_test.go, and the custom-validator factory wiring — with
+// panic_safety_test.go, and the custom-validator factory wiring — with
 // the same fullMockValidator/minimalMockValidator mocks actually INVOKED — by
 // TestComponentFactory_Validator in utils_test.go, which is the stronger
 // assertion.)

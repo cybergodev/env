@@ -66,6 +66,114 @@ func Struct(v interface{}, prefix string) (map[string]string, error) {
 	return marshalStruct(v, prefix, 0)
 }
 
+// structTagInfo carries the resolved struct-tag data for one field.
+type structTagInfo struct {
+	// key is the mapping key supplied by the highest-priority tag layer that
+	// carries a non-empty name; empty when every layer is absent or nameless
+	// (the caller then falls back to the uppercased field name).
+	key string
+	// skip reports a "-" marker at the first layer that carries a tag.
+	skip bool
+	// inline reports a yaml `,inline` option: struct-kind fields merge into
+	// the parent key space instead of nesting under the field name.
+	inline bool
+	// omitempty reports a yaml/json `,omitempty` option: marshal omits the
+	// field when its value is the zero value (in addition to the standing
+	// rule of omitting values that marshal to "").
+	omitempty bool
+}
+
+// structTagKey resolves a field's mapping key through the tag chain
+// env → yaml → json → (caller's) uppercased field name:
+//
+//   - `env:"KEY"` wins outright; the inline `,envDefault:V` form is stripped.
+//   - `yaml:"name"` and `json:"name"` are honored when no env name applies
+//     (options after the first comma are ignored except yaml/json's
+//     `,inline` / `,omitempty`).
+//   - a "-" marker at the first layer that carries a tag skips the field.
+//   - a tag with an empty name (`env:""`, `yaml:",omitempty"`) falls through
+//     to the next layer; its options are ignored.
+//
+// The resolution only picks the key NAME. Case handling is left to the
+// lookup layer (LookupInMap resolves case-insensitively), so camelCase
+// yaml/json names match the uppercased flattened keys a structured file
+// produces, as long as the underscores line up.
+func structTagKey(fieldType reflect.StructField) structTagInfo {
+	// pending carries the options of a nameless yaml tag (`yaml:",inline"` —
+	// the canonical inline spelling has no name) so they still apply to the
+	// field, whichever layer finally supplies the key.
+	pending := structTagInfo{}
+
+	if tag := fieldType.Tag.Get("env"); tag != "" {
+		if tag == "-" {
+			return structTagInfo{skip: true}
+		}
+		// The inline default form `KEY,envDefault:VALUE` contributes KEY only;
+		// structInto parses the same form for the default value.
+		if idx := strings.Index(tag, ",envDefault:"); idx >= 0 {
+			tag = tag[:idx]
+		}
+		// A nameless env tag (`env:""`, `env:",omitempty"`) falls through to
+		// the next layer — a tag still starting with ',' after the
+		// envDefault strip is options-only, and returning it as the key
+		// previously minted literal ",OMITFIELD"-style keys.
+		if tag != "" && !strings.HasPrefix(tag, ",") {
+			return structTagInfo{key: tag}
+		}
+	}
+
+	if tag := fieldType.Tag.Get("yaml"); tag != "" {
+		if tag == "-" {
+			return structTagInfo{skip: true}
+		}
+		name, inline, omitempty := splitTagOptions(tag)
+		if name != "" {
+			return structTagInfo{key: name, inline: inline, omitempty: omitempty}
+		}
+		pending = structTagInfo{inline: inline, omitempty: omitempty}
+	}
+
+	if tag := fieldType.Tag.Get("json"); tag != "" {
+		if tag == "-" {
+			return structTagInfo{skip: true}
+		}
+		name, _, _ := splitTagOptions(tag)
+		if name != "" {
+			info := pending
+			info.key = name
+			return info
+		}
+	}
+
+	return pending
+}
+
+// splitTagOptions splits a struct tag value ("name,opt1,opt2") into its name
+// and the inline/omitempty flags. Unknown options are ignored.
+func splitTagOptions(tag string) (name string, inline, omitempty bool) {
+	parts := strings.Split(tag, ",")
+	name = parts[0]
+	for _, opt := range parts[1:] {
+		switch opt {
+		case "inline":
+			inline = true
+		case "omitempty":
+			omitempty = true
+		}
+	}
+	return name, inline, omitempty
+}
+
+// joinFieldErrors builds the aggregate for one struct level. Inner
+// aggregates (from nested recursion) are appended as single entries so each
+// nested struct's failures stay attributed to their path.
+func joinFieldErrors(errs []error) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	return &TypeError{Errors: errs}
+}
+
 // maxStructNestingDepth bounds struct-reflection recursion on both the
 // marshal and unmarshal sides. Real config structs nest far below this (the
 // JSON/YAML flatten default depth is 16); the cap exists solely to turn a
@@ -118,6 +226,11 @@ func marshalStruct(v interface{}, prefix string, depth int) (map[string]string, 
 	typ := val.Type()
 	result := make(map[string]string, val.NumField())
 
+	// Field conversion failures are collected across the whole struct and
+	// returned together as a *TypeError; on error NO map is returned
+	// (all-or-nothing), unlike the unmarshal side's partial fill.
+	var fieldErrs []error
+
 	for i := 0; i < val.NumField(); i++ {
 		field := val.Field(i)
 		fieldType := typ.Field(i)
@@ -127,21 +240,13 @@ func marshalStruct(v interface{}, prefix string, depth int) (map[string]string, 
 			continue
 		}
 
-		// Get env tag
-		tag := fieldType.Tag.Get("env")
-		if tag == "-" {
+		// Resolve the mapping key through the tag chain env → yaml → json →
+		// uppercased field name (see structTagKey).
+		info := structTagKey(fieldType)
+		if info.skip {
 			continue
 		}
-
-		// Determine the key. The inline default form `env:"KEY,envDefault:V"`
-		// contributes only KEY: structInto parses the same form, and emitting
-		// the full tag as the key previously produced unusable entries (and a
-		// later MarshalError at .env emission, where ',' fails the key
-		// pattern).
-		key := tag
-		if idx := strings.Index(tag, ",envDefault:"); idx >= 0 {
-			key = tag[:idx]
-		}
+		key := info.key
 		if key == "" {
 			key = ToUpperASCII(fieldType.Name)
 		}
@@ -154,10 +259,18 @@ func marshalStruct(v interface{}, prefix string, depth int) (map[string]string, 
 		// are scalar-like and fall through to valueToString's marshaler
 		// branch, which field recursion made unreachable (recursing walked
 		// their unexported internals and silently contributed nothing).
+		// A yaml `,inline` field merges into the parent key space: the
+		// recursion carries the parent's prefix instead of nesting under the
+		// field name.
+		nestedPrefix := key
+		if info.inline {
+			nestedPrefix = prefix
+		}
 		if field.Kind() == reflect.Struct && !implementsTextMarshaler(field) {
-			nested, err := marshalStruct(field.Interface(), key, depth+1)
+			nested, err := marshalStruct(field.Interface(), nestedPrefix, depth+1)
 			if err != nil {
-				return nil, err
+				fieldErrs = append(fieldErrs, err)
+				continue
 			}
 			for k, v := range nested {
 				result[k] = v
@@ -169,9 +282,10 @@ func marshalStruct(v interface{}, prefix string, depth int) (map[string]string, 
 		// *time.Time passes the probe through its value-receiver methods)
 		if field.Kind() == reflect.Pointer && !field.IsNil() {
 			if field.Elem().Kind() == reflect.Struct && !implementsTextMarshaler(field) {
-				nested, err := marshalStruct(field.Elem().Interface(), key, depth+1)
+				nested, err := marshalStruct(field.Elem().Interface(), nestedPrefix, depth+1)
 				if err != nil {
-					return nil, err
+					fieldErrs = append(fieldErrs, err)
+					continue
 				}
 				for k, v := range nested {
 					result[k] = v
@@ -183,14 +297,25 @@ func marshalStruct(v interface{}, prefix string, depth int) (map[string]string, 
 		// Convert value to string
 		strVal, err := valueToString(field)
 		if err != nil {
-			return nil, fmt.Errorf("field %s: %w", fieldType.Name, err)
+			fieldErrs = append(fieldErrs, fmt.Errorf("field %s: %w", fieldType.Name, err))
+			continue
 		}
 
-		if strVal != "" {
-			result[key] = strVal
+		// Values that marshal to "" are omitted (empty strings, nil pointers,
+		// empty slices); an explicit yaml/json `,omitempty` additionally
+		// drops zero scalar values (0, false, zero time.Duration).
+		if strVal == "" {
+			continue
 		}
+		if info.omitempty && field.IsZero() {
+			continue
+		}
+		result[key] = strVal
 	}
 
+	if err := joinFieldErrors(fieldErrs); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 
@@ -202,14 +327,28 @@ func marshalStruct(v interface{}, prefix string, depth int) (map[string]string, 
 // Recursion is bounded by maxStructNestingDepth: a self-referential struct
 // type returns a *MarshalError instead of recursing (and allocating) forever.
 func StructInto(data map[string]string, val reflect.Value, prefix string) error {
-	return structInto(data, val, prefix, 0)
+	_, err := structInto(data, val, prefix, 0)
+	return err
 }
 
-func structInto(data map[string]string, val reflect.Value, prefix string, depth int) error {
+// structInto recurses over val's fields; matched reports whether any leaf
+// key under this subtree was actually present in data (defaults do not
+// count). The pointer branch uses it to allocate a nil nested-struct
+// pointer only when the input addresses the subtree, so an absent subtree
+// leaves the pointer nil — the encoding/json and yaml.v3 contract, and the
+// mirror of marshalStruct omitting nil pointers (stable round-trip).
+func structInto(data map[string]string, val reflect.Value, prefix string, depth int) (bool, error) {
 	if depth > maxStructNestingDepth {
-		return errStructDepthExceeded(prefix)
+		return false, errStructDepthExceeded(prefix)
 	}
 	typ := val.Type()
+	matched := false
+
+	// Field failures are collected across the whole struct and returned
+	// together as a *TypeError: every remaining field is still populated
+	// (partial fill, mirroring yaml.v3), and errors.As/Is reach each
+	// individual field error through the aggregate's Unwrap.
+	var fieldErrs []error
 
 	for i := 0; i < val.NumField(); i++ {
 		field := val.Field(i)
@@ -220,19 +359,19 @@ func structInto(data map[string]string, val reflect.Value, prefix string, depth 
 			continue
 		}
 
-		// Get env tag
-		tag := fieldType.Tag.Get("env")
-		if tag == "-" {
+		// Resolve the mapping key through the tag chain env → yaml → json →
+		// uppercased field name (see structTagKey). The inline
+		// `,envDefault:` default is an env-tag concept and is parsed from
+		// the env tag independently of which layer supplied the key.
+		info := structTagKey(fieldType)
+		if info.skip {
 			continue
 		}
+		key := info.key
 
-		// Parse env tag for inline default: "KEY,envDefault:VALUE"
-		key := tag
 		defaultVal := fieldType.Tag.Get("envDefault")
-
-		if tag != "" && strings.Contains(tag, ",envDefault:") {
+		if tag := fieldType.Tag.Get("env"); strings.Contains(tag, ",envDefault:") {
 			parts := strings.SplitN(tag, ",envDefault:", 2)
-			key = parts[0]
 			if len(parts) > 1 && defaultVal == "" {
 				defaultVal = parts[1]
 			}
@@ -242,6 +381,19 @@ func structInto(data map[string]string, val reflect.Value, prefix string, depth 
 		if key == "" {
 			key = ToUpperASCII(fieldType.Name)
 		}
+		if prefix != "" {
+			key = buildPrefixedKey(prefix, key)
+		}
+
+		// Nested fields nest under this field's key, accumulating the outer
+		// prefix — mirroring marshalStruct and the JSON/YAML flatteners so an
+		// untagged Inner{Host} round-trips through INNER_HOST in both
+		// directions. A yaml `,inline` field merges into the parent key
+		// space: the recursion carries the parent's prefix unchanged.
+		nestedPrefix := key
+		if info.inline {
+			nestedPrefix = prefix
+		}
 
 		// Handle nested structs — except struct kinds implementing
 		// encoding.TextUnmarshaler (time.Time): those are scalar-like and
@@ -249,18 +401,12 @@ func structInto(data map[string]string, val reflect.Value, prefix string, depth 
 		// TextUnmarshaler branch was unreachable for struct kinds (recursion
 		// walked unexported internals and silently matched nothing).
 		if field.Kind() == reflect.Struct && !implementsTextUnmarshaler(field) {
-			// Prefix nested fields with this field's key (tag or uppercased
-			// field name), accumulating the outer prefix — mirroring
-			// marshalStruct and the JSON/YAML flatteners so an untagged
-			// Inner{Host} round-trips through INNER_HOST in both directions.
-			// Regression: the prefix was previously passed only when the
-			// field had an explicit env tag and did not accumulate, so
-			// untagged nested structs looked up HOST and silently dropped the
-			// flattened value, and tagged multi-level nesting looked up
-			// I_HOST where marshal emits M_I_HOST.
-			nestedPrefix := buildPrefixedKey(prefix, key)
-			if err := structInto(data, field, nestedPrefix, depth+1); err != nil {
-				return err
+			m, err := structInto(data, field, nestedPrefix, depth+1)
+			if err != nil {
+				fieldErrs = append(fieldErrs, err)
+			}
+			if m {
+				matched = true
 			}
 			continue
 		}
@@ -269,14 +415,23 @@ func structInto(data map[string]string, val reflect.Value, prefix string, depth 
 		// matches through its pointer method set and is set as a leaf)
 		if field.Kind() == reflect.Pointer {
 			if field.Type().Elem().Kind() == reflect.Struct && !implementsTextUnmarshaler(field) {
-				// Create new struct if needed
+				// Create new struct if needed, but only keep it when the
+				// input actually addresses the subtree: a nil pointer with
+				// no matching key stays nil (json/yaml semantics; the
+				// scratch allocation is undone below).
+				allocated := false
 				if field.IsNil() {
 					field.Set(reflect.New(field.Type().Elem()))
+					allocated = true
 				}
-				// Same prefix accumulation as the struct branch above.
-				nestedPrefix := buildPrefixedKey(prefix, key)
-				if err := structInto(data, field.Elem(), nestedPrefix, depth+1); err != nil {
-					return err
+				m, err := structInto(data, field.Elem(), nestedPrefix, depth+1)
+				if err != nil {
+					fieldErrs = append(fieldErrs, err)
+				}
+				if m {
+					matched = true
+				} else if allocated {
+					field.Set(reflect.Zero(field.Type()))
 				}
 				continue
 			}
@@ -284,9 +439,6 @@ func structInto(data map[string]string, val reflect.Value, prefix string, depth 
 
 		// Leaf path: non-struct fields, and struct kinds diverted from the
 		// recursion branches above by the TextUnmarshaler probes.
-		if prefix != "" {
-			key = buildPrefixedKey(prefix, key)
-		}
 
 		// Gets value from data using case-insensitive and dot-notation resolution
 		value, ok := LookupInMap(data, key)
@@ -296,15 +448,17 @@ func structInto(data map[string]string, val reflect.Value, prefix string, depth 
 			} else {
 				continue
 			}
+		} else {
+			matched = true
 		}
 
 		// Set the value
 		if err := setFieldValue(field, value); err != nil {
-			return fmt.Errorf("field %s: %w", fieldType.Name, err)
+			fieldErrs = append(fieldErrs, fmt.Errorf("field %s: %w", fieldType.Name, err))
 		}
 	}
 
-	return nil
+	return matched, joinFieldErrors(fieldErrs)
 }
 
 // valueToString converts a reflect.Value to a string for env format.
@@ -342,6 +496,17 @@ func valueToString(v reflect.Value) (string, error) {
 			}
 			return string(data), nil
 		}
+	}
+
+	// Interface-kind values the marshaler probes did not catch: unwrap the
+	// dynamic value and render it (an `any` field holding a string/int
+	// previously fell to "unsupported type: interface", failing the whole
+	// marshal). A nil interface renders empty, like a nil pointer.
+	if v.Kind() == reflect.Interface {
+		if v.IsNil() {
+			return "", nil
+		}
+		return valueToString(v.Elem())
 	}
 
 	// Handle based on kind
@@ -578,6 +743,21 @@ func setFieldValue(field reflect.Value, value string) error {
 		field.SetFloat(f)
 	case reflect.Slice:
 		return setSliceValue(field, value)
+	case reflect.Interface:
+		// The env grammar is string-based, so an interface field (e.g.
+		// `any`) stores the string itself when the interface admits it —
+		// the unmarshal mirror of valueToString's interface unwrap, keeping
+		// Struct→StructInto round-trips working. A constrained interface
+		// (io.Reader-style) cannot be fabricated from a string and stays
+		// an error rather than a reflect.Set panic on the incompatible type.
+		sv := reflect.ValueOf(value)
+		if !sv.Type().AssignableTo(field.Type()) {
+			return &MarshalError{
+				Field:   "value",
+				Message: fmt.Sprintf("interface type %s cannot hold a string value", field.Type()),
+			}
+		}
+		field.Set(sv)
 	default:
 		return &MarshalError{
 			Field:   "value",

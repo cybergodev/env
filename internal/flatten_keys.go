@@ -55,6 +55,16 @@ func buildFlatArrayIndex(prefix string, index int, delimiter, indexFormat string
 	return prefix + delimiter + indexStr
 }
 
+// emptyKeyLocation renders the location context shared by both formats'
+// empty-key errors: "" is the document root, anything else names the parent
+// path the empty key appeared under.
+func emptyKeyLocation(path string) string {
+	if path == "" {
+		return "at the document root"
+	}
+	return fmt.Sprintf("under %q", path)
+}
+
 // decodedFlattenOpts carries the per-format knobs of the shared decoded-JSON
 // value walk.
 type decodedFlattenOpts struct {
@@ -63,6 +73,18 @@ type decodedFlattenOpts struct {
 	numberAsString bool
 	delim          string
 	indexFmt       string
+}
+
+// formatFloatLeaf renders a NumberAsString float leaf: whole numbers as
+// integers, everything else via FormatFloat('f', -1). Shared by this file's
+// float64 arm and the YAML scalar converter (convertYAMLScalar) so the two
+// formats cannot drift — keeping the render rules in one place is the reason
+// this shared walker exists.
+func formatFloatLeaf(num float64) string {
+	if num == float64(int64(num)) {
+		return strconv.FormatInt(int64(num), 10)
+	}
+	return strconv.FormatFloat(num, 'f', -1, 64)
 }
 
 // flattenDecoded walks a decoded JSON value tree (any of the six types
@@ -79,10 +101,15 @@ type decodedFlattenOpts struct {
 // prefix is not a storable key, so root-level scalars and an empty root
 // container are skipped. Empty containers under a real key store "" (a key
 // present in the document exists in the store), mirroring null handling.
+// An empty object key ("") is rejected via mkEmptyKey at any depth: it has no
+// storable name (root: the entry would be silently dropped or its children
+// re-parented into the parent namespace), matching the YAML block parser's
+// loud empty-key rejection.
 func flattenDecoded(value interface{}, prefix string, opts decodedFlattenOpts, result map[string]string, depth int,
 	store func(map[string]string, string, string) error,
 	mkErr func(path string, maxDepth int) error,
-	mkUnsupported func(path string, v interface{}) error) error {
+	mkUnsupported func(path string, v interface{}) error,
+	mkEmptyKey func(path string) error) error {
 
 	if depth >= opts.maxDepth {
 		return mkErr(prefix, opts.maxDepth)
@@ -111,11 +138,7 @@ func flattenDecoded(value interface{}, prefix string, opts decodedFlattenOpts, r
 			return nil
 		}
 		if opts.numberAsString {
-			// Format as integer if it's a whole number
-			if v == float64(int64(v)) {
-				return store(result, prefix, strconv.FormatInt(int64(v), 10))
-			}
-			return store(result, prefix, strconv.FormatFloat(v, 'f', -1, 64))
+			return store(result, prefix, formatFloatLeaf(v))
 		}
 		return store(result, prefix, fmt.Sprintf("%v", v))
 
@@ -134,7 +157,7 @@ func flattenDecoded(value interface{}, prefix string, opts decodedFlattenOpts, r
 		}
 		for i, item := range v {
 			itemPrefix := buildFlatArrayIndex(prefix, i, opts.delim, opts.indexFmt)
-			if err := flattenDecoded(item, itemPrefix, opts, result, depth+1, store, mkErr, mkUnsupported); err != nil {
+			if err := flattenDecoded(item, itemPrefix, opts, result, depth+1, store, mkErr, mkUnsupported, mkEmptyKey); err != nil {
 				return err
 			}
 		}
@@ -147,8 +170,11 @@ func flattenDecoded(value interface{}, prefix string, opts decodedFlattenOpts, r
 			return store(result, prefix, "")
 		}
 		for key, val := range v {
+			if key == "" {
+				return mkEmptyKey(prefix)
+			}
 			keyPrefix := buildFlatKey(prefix, key, opts.delim)
-			if err := flattenDecoded(val, keyPrefix, opts, result, depth+1, store, mkErr, mkUnsupported); err != nil {
+			if err := flattenDecoded(val, keyPrefix, opts, result, depth+1, store, mkErr, mkUnsupported, mkEmptyKey); err != nil {
 				return err
 			}
 		}

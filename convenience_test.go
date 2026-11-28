@@ -7,7 +7,10 @@ import (
 	"reflect"
 	"strconv"
 	"testing"
+
 	"time"
+
+	"github.com/cybergodev/env/internal"
 )
 
 // ============================================================================
@@ -144,28 +147,6 @@ func TestConvenienceLookup(t *testing.T) {
 			t.Errorf("Lookup(\"\") = (%q, %v), want (\"\", false)", value, ok)
 		}
 	})
-}
-
-func TestConvenienceSet(t *testing.T) {
-	loader := setupTestLoader(t)
-
-	if err := setDefaultLoader(loader); err != nil {
-		t.Fatalf("setDefaultLoader() error = %v", err)
-	}
-
-	// Test Set
-	if err := Set("KEY", "value"); err != nil {
-		t.Errorf("Set() error = %v", err)
-	}
-
-	// Verify the value was set
-	value, ok := Lookup("KEY")
-	if !ok {
-		t.Error("Set should set the key")
-	}
-	if value != "value" {
-		t.Errorf("Set() value = %q, want %q", value, "value")
-	}
 }
 
 func TestConvenienceNoLoader(t *testing.T) {
@@ -890,97 +871,13 @@ func TestLoadMissingFileBehavior(t *testing.T) {
 // Keys/All/Len/Delete Function Tests
 // ============================================================================
 
-// TestKeysAllLen verifies the three introspection accessors in one table:
-// they share the same setup (two keys in the default loader) and only differ
-// in the accessor under test.
-func TestKeysAllLen(t *testing.T) {
-	resetDefaultLoader()
-	defer resetDefaultLoader()
-
-	cfg := DefaultConfig()
-	loader, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-
-	if err := loader.Set("KEY1", "value1"); err != nil {
-		t.Fatalf("Set() error = %v", err)
-	}
-	if err := loader.Set("KEY2", "value2"); err != nil {
-		t.Fatalf("Set() error = %v", err)
-	}
-
-	if err := setDefaultLoader(loader); err != nil {
-		t.Fatalf("setDefaultLoader() error = %v", err)
-	}
-
-	t.Run("Keys returns both keys", func(t *testing.T) {
-		keys := Keys()
-		if len(keys) != 2 {
-			t.Fatalf("Keys() returned %d keys, want 2", len(keys))
-		}
-		keyMap := make(map[string]bool)
-		for _, k := range keys {
-			keyMap[k] = true
-		}
-		if !keyMap["KEY1"] || !keyMap["KEY2"] {
-			t.Errorf("Keys() = %v, want [KEY1, KEY2]", keys)
-		}
-	})
-
-	t.Run("All returns both entries", func(t *testing.T) {
-		all := All()
-		if len(all) != 2 {
-			t.Fatalf("All() returned %d entries, want 2", len(all))
-		}
-		if all["KEY1"] != "value1" {
-			t.Errorf("All()[\"KEY1\"] = %q, want %q", all["KEY1"], "value1")
-		}
-		if all["KEY2"] != "value2" {
-			t.Errorf("All()[\"KEY2\"] = %q, want %q", all["KEY2"], "value2")
-		}
-	})
-
-	t.Run("Len returns the entry count", func(t *testing.T) {
-		if count := Len(); count != 2 {
-			t.Errorf("Len() = %d, want 2", count)
-		}
-	})
-}
-
-func TestDelete(t *testing.T) {
-	resetDefaultLoader()
-	defer resetDefaultLoader()
-
-	cfg := DefaultConfig()
-	loader, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-
-	if err := loader.Set("KEY_TO_DELETE", "value"); err != nil {
-		t.Fatalf("Set() error = %v", err)
-	}
-
-	if err := setDefaultLoader(loader); err != nil {
-		t.Fatalf("setDefaultLoader() error = %v", err)
-	}
-
-	// Verify key exists
-	if _, ok := Lookup("KEY_TO_DELETE"); !ok {
-		t.Fatal("KEY_TO_DELETE should exist before delete")
-	}
-
-	// Delete the key
-	if err := Delete("KEY_TO_DELETE"); err != nil {
-		t.Fatalf("Delete() error = %v", err)
-	}
-
-	// Verify key no longer exists
-	if _, ok := Lookup("KEY_TO_DELETE"); ok {
-		t.Error("KEY_TO_DELETE should not exist after delete")
-	}
-}
+// (TestKeysAllLen, TestDelete and TestConvenienceSet were removed in the
+// FIX-001 pass: every assertion — package Keys/All/Len parity, package
+// Set→visible, package Delete→gone — is pinned by consistency_test.go's
+// TestConsistency_PackageLevelMatchesLoader (G1 rows + mutator block) and
+// the same-named TestLoader_* method tests. The removed tests also built
+// their default loader from an unmodified DefaultConfig, silently
+// auto-loading any host .env file present in the working directory.)
 
 // ============================================================================
 // GetSecure/Validate Function Tests
@@ -1522,5 +1419,43 @@ func TestLookup_CommaSeparatedFallback(t *testing.T) {
 					tt.key, gotValue, gotOK, tt.wantValue, tt.wantOK)
 			}
 		})
+	}
+}
+
+// TestLookup_FastPathMatchesResolveKey pins the dot-free fast path in
+// Loader.Lookup against internal.ResolveKey over the same probe table: the
+// fast path inlines ResolveKey's steps 1-2 (exact, then uppercased probe)
+// and MUST answer identically for every key shape — a resolution-order
+// change on either side has to fail this test, not drift silently.
+func TestLookup_FastPathMatchesResolveKey(t *testing.T) {
+	sm := newSecureMap()
+	for k, v := range map[string]string{
+		"plain":       "v1",
+		"UPPER_ONLY":  "v2",
+		"Mixed":       "v3",
+		"dot.ted.key": "v4",
+		"DOT.ONLY":    "v5",
+	} {
+		sm.Set(k, v)
+	}
+	loader := &Loader{vars: sm}
+
+	keys := []string{
+		"plain", "PLAIN", // exact / upper hit
+		"upper_only", "UPPER_ONLY", // case variants
+		"Mixed", "mixed",
+		"absent", "ABSENT",
+		"dot.ted.key", "DOT.TED.KEY", // dotted, exact and upper
+		"dot.only", "DOT.ONLY",
+		"dot.ted.absent",
+		"", // empty key
+	}
+	for _, key := range keys {
+		direct, directOK := loader.Lookup(key)
+		viaResolve, resolveOK := internal.ResolveKey(key, sm.Get)
+		if directOK != resolveOK || direct != viaResolve {
+			t.Errorf("Lookup(%q) = (%q, %v), ResolveKey = (%q, %v) — fast path drifted",
+				key, direct, directOK, viaResolve, resolveOK)
+		}
 	}
 }

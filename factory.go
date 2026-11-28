@@ -11,7 +11,6 @@ package env
 
 import (
 	"io"
-	"sync"
 	"sync/atomic"
 
 	"github.com/cybergodev/env/internal"
@@ -22,11 +21,10 @@ import (
 // ComponentFactory is safe for concurrent use.
 type ComponentFactory struct {
 	// Store interfaces; concrete type detection via type assertion when needed
-	validator internal.LineKeyValidator
-	auditor   internal.LineAuditLogger
-	expander  internal.LineExpander
+	validator internal.KeyValidator
+	auditor   internal.AuditLogger
+	expander  internal.VariableExpander
 	closed    atomic.Bool
-	mu        sync.Mutex // Protects Close()
 
 	// Cached public-facing adapters (set once during construction)
 	cachedValidator Validator
@@ -56,6 +54,10 @@ func (f *ComponentFactory) Auditor() FullAuditLogger {
 // After calling Close, the factory should not be used.
 // Safe to call multiple times; subsequent calls return nil.
 // This method is safe for concurrent use.
+//
+// The CAS is the whole synchronization: it guarantees single execution of the
+// teardown. There is no Close-vs-use lock — component accessors keep
+// returning the (now-closed) components afterwards.
 func (f *ComponentFactory) Close() error {
 	if f == nil {
 		return nil
@@ -64,9 +66,6 @@ func (f *ComponentFactory) Close() error {
 	if !f.closed.CompareAndSwap(false, true) {
 		return nil // Already closed
 	}
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
 
 	// Try to close if it implements io.Closer
 	if c, ok := f.auditor.(io.Closer); ok {
@@ -89,8 +88,8 @@ func (f *ComponentFactory) Expander() VariableExpander {
 	if f == nil {
 		return nil
 	}
-	// VariableExpander and internal.LineExpander are now the same type
-	// via type aliases, so direct return works
+	// internal.VariableExpander is the canonical internal interface; the
+	// root VariableExpander is an alias of it, so direct return works.
 	return f.expander
 }
 
@@ -126,11 +125,20 @@ func (c *Config) buildComponentFactoryWithFS(fs FileSystem) *ComponentFactory {
 		lookup = nil
 	}
 
-	// Start with pre-computed default forbidden keys
-	forbiddenKeys := make([]string, 0, len(defaultForbiddenKeysSlice)+len(c.ForbiddenKeys))
-	forbiddenKeys = append(forbiddenKeys, defaultForbiddenKeysSlice...)
-	// Add custom forbidden keys
-	forbiddenKeys = append(forbiddenKeys, c.ForbiddenKeys...)
+	// Forbidden-key policy: with no customs, hand the validator the shared
+	// prebuilt set (zero allocations — copying the ~100-entry slice and
+	// rebuilding its map cost several KB on every construction, which the
+	// one-shot parse APIs pay per call). Customs build a combined list and a
+	// fresh set; the shared one is never written.
+	forbiddenKeys := c.ForbiddenKeys
+	forbiddenSet := defaultForbiddenSet
+	if len(c.ForbiddenKeys) > 0 {
+		combined := make([]string, 0, len(defaultForbiddenKeysSlice)+len(c.ForbiddenKeys))
+		combined = append(combined, defaultForbiddenKeysSlice...)
+		combined = append(combined, c.ForbiddenKeys...)
+		forbiddenKeys = combined
+		forbiddenSet = nil // NewValidator builds a private set from the combined slice
+	}
 
 	factory := &ComponentFactory{}
 
@@ -144,6 +152,7 @@ func (c *Config) buildComponentFactoryWithFS(fs FileSystem) *ComponentFactory {
 			KeyPattern:     c.KeyPattern,
 			AllowedKeys:    c.AllowedKeys,
 			ForbiddenKeys:  forbiddenKeys,
+			ForbiddenSet:   forbiddenSet,
 			RequiredKeys:   c.RequiredKeys,
 			MaxKeyLength:   c.MaxKeyLength,
 			MaxValueLength: c.MaxValueLength,

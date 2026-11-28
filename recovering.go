@@ -20,6 +20,7 @@
 // optionals; when the wrapped component lacks one, the method reproduces
 // exactly what the failed probe produced before (documented per method), so
 // wrapping is behavior-identical for components that do not panic.
+
 package env
 
 import (
@@ -104,14 +105,31 @@ func (w *recoveringValidator) ValidateValue(value string) (err error) {
 	return w.Validator.ValidateValue(value)
 }
 
-// ValidateRequired checks required keys with panic containment.
+// ValidateRequired checks required keys with panic containment. The keys
+// set arriving here is the library's pooled uppercase-key index, returned
+// to the pool (cleared, then reused by an unrelated parse) the moment the
+// caller returns; user code is handed a PRIVATE COPY so an implementation
+// that retains the set — stores it, or reads it from a goroutine it
+// spawned — cannot observe the recycling or hit a concurrent-map panic.
+// The built-in validator does not retain and keeps the zero-copy pooled
+// path.
 func (w *recoveringValidator) ValidateRequired(keys map[string]bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = panicError("custom validator ValidateRequired", r)
 		}
 	}()
-	return w.Validator.ValidateRequired(keys)
+	return w.Validator.ValidateRequired(cloneBoolKeySet(keys))
+}
+
+// cloneBoolKeySet copies a pooled set so user code can never alias pool
+// state.
+func cloneBoolKeySet(keys map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(keys))
+	for k, ok := range keys {
+		out[k] = ok
+	}
+	return out
 }
 
 // ValidateSetKey validates a programmatically-set key with panic containment.
@@ -533,25 +551,36 @@ func (w *recoveringFile) Sync() (err error) {
 // ============================================================================
 
 var (
-	_ EnvParser = (*recoveringParser)(nil)
-	_ io.Closer = (*recoveringParser)(nil)
+	_ EnvParser               = (*recoveringParser)(nil)
+	_ io.Closer               = (*recoveringParser)(nil)
+	_ multiDocumentYAMLParser = (*recoveringParser)(nil)
 )
 
 // recoveringParser wraps a parser produced by a registered (custom) parser
 // factory so a panic in its Parse surfaces as a parse error instead of
 // crashing the process — the Parse-time counterpart of invokeParserFactory's
 // construction-time containment. The io.Closer cleanup paths in Close and
-// createParsers probe for Close; the wrapper keeps that working.
+// createParsers probe for Close; the wrapper keeps that working. It always
+// satisfies multiDocumentYAMLParser too: a wrapped multi-document parser is
+// delegated to, and a wrapped parser without the capability reproduces
+// UnmarshalYAMLDocumentsWithConfig's fallback (single-document Parse wrapped
+// in a one-element slice), so wrapping never changes which code path the
+// multi-document API probes into (capability preservation, see the package
+// comment).
 type recoveringParser struct {
 	EnvParser
-	closer io.Closer // non-nil when the wrapped parser implements io.Closer
+	closer   io.Closer               // non-nil when the wrapped parser implements io.Closer
+	parseAll multiDocumentYAMLParser // non-nil when the wrapped parser implements the multi-document surface
 }
 
-// newRecoveringParser wraps p, snapshotting its io.Closer capability.
+// newRecoveringParser wraps p, snapshotting its optional capabilities.
 func newRecoveringParser(p EnvParser) *recoveringParser {
 	w := &recoveringParser{EnvParser: p}
 	if c, ok := p.(io.Closer); ok {
 		w.closer = c
+	}
+	if m, ok := p.(multiDocumentYAMLParser); ok {
+		w.parseAll = m
 	}
 	return w
 }
@@ -564,6 +593,26 @@ func (w *recoveringParser) Parse(r io.Reader, filename string) (vars map[string]
 		}
 	}()
 	return w.EnvParser.Parse(r, filename)
+}
+
+// ParseAll parses a multi-document stream with panic containment. Fallback
+// when the wrapped parser lacks the capability: a single-document Parse
+// returned as a one-document slice — exactly what the failed
+// multiDocumentYAMLParser probe produced before wrapping existed.
+func (w *recoveringParser) ParseAll(r io.Reader, filename string) (docs []map[string]string, err error) {
+	if w.parseAll == nil {
+		vars, perr := w.Parse(r, filename)
+		if perr != nil {
+			return nil, perr
+		}
+		return []map[string]string{vars}, nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			docs, err = nil, panicError("parser ParseAll", r)
+		}
+	}()
+	return w.parseAll.ParseAll(r, filename)
 }
 
 // Close closes the wrapped parser with containment. A parser that does not

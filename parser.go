@@ -286,7 +286,10 @@ func (p *parser) Parse(r io.Reader, filename string) (map[string]string, error) 
 	if err := scanner.Err(); err != nil {
 		if errors.Is(err, ErrFileTooLarge) || errors.Is(err, ErrLineTooLong) {
 			_ = p.auditor.LogError(internal.ActionParse, "", err.Error())
-			return nil, err
+			// Same FileError wrapping as the structured parsers' size_check, so
+			// an oversized file names itself in a multi-file LoadFiles;
+			// FileError.Unwrap keeps errors.Is(..., ErrFileTooLarge) working.
+			return nil, &FileError{Path: filename, Op: "size_check", Err: err}
 		}
 		return nil, newParseError(filename, lineNum, "", err)
 	}

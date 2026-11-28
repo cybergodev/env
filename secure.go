@@ -114,8 +114,8 @@ func NewSecureValueStrict(value string) (*SecureValue, error) {
 // (shard.mu.Lock → sv.mu.Lock). secureMap.Get deliberately skips sv.mu and
 // reads sv.data under shard.mu.RLock alone, so every writer of sv.data —
 // this method included — MUST be reached through shard.mu.Lock (see the lock
-// analysis on secureMap.Get). Do not add an sv.data write path that is not
-// shard-locked.
+// analysis on secureMap.Get; pinned by TestLoader_ConcurrentSetTwoValueInvariant
+// under -race). Do not add an sv.data write path that is not shard-locked.
 //
 // Memory Locking: If enabled globally, attempts to lock the memory
 // to prevent swapping to disk. Locking failures are handled according
@@ -129,15 +129,15 @@ func (sv *SecureValue) reset(value string) {
 	// Clear existing data for security
 	// This must happen before any early returns to ensure old sensitive data is wiped
 	if sv.data != nil {
-		// Unlock memory before clearing (if it was locked)
+		// SECURITY: wipe BEFORE unlocking — between the unlock syscall and a
+		// later zero-store the still-plaintext page would be swappable again,
+		// the exact window mlock exists to close. Wiping a locked page is
+		// legal (mlock prevents paging, not writes).
+		clear(sv.data[:cap(sv.data)])
 		if sv.locked {
 			internal.UnlockMemory(sv.data)
 			sv.locked = false
 		}
-		// SECURITY: clear the full capacity, not just len — the buffer is
-		// dropped or re-sliced below, and clearing to cap guarantees no byte
-		// of the old value can survive in [len, cap) slack.
-		clear(sv.data[:cap(sv.data)])
 	}
 
 	// Reset lock error state
@@ -255,18 +255,18 @@ func (sv *SecureValue) clearDataLocked() {
 		return
 	}
 
-	// Unlock memory before clearing (if it was locked)
-	if sv.locked {
-		internal.UnlockMemory(sv.data)
-		sv.locked = false
-	}
-
-	// Use volatile-style clearing to prevent compiler optimization
+	// Use volatile-style clearing to prevent compiler optimization. SECURITY:
+	// wipe BEFORE unlocking (see reset's note) — a locked page can be written,
+	// so clearing first never leaves the plaintext swappable.
 	dataPtr := unsafe.Pointer(&full[0])
 	for i := range full {
 		*(*byte)(unsafe.Add(dataPtr, i)) = 0
 	}
 	runtime.KeepAlive(full)
+	if sv.locked {
+		internal.UnlockMemory(sv.data)
+		sv.locked = false
+	}
 	sv.data = nil
 	sv.lockErr = nil
 }
@@ -350,6 +350,11 @@ func (sv *SecureValue) Close() error {
 // This is more efficient than Close() for high-frequency operations
 // as it allows the SecureValue to be reused.
 //
+// SECURITY: pooling means a stale pointer held past Release can be handed to
+// a later NewSecureValue and repurposed — such a pointer then observes the
+// OTHER value's plaintext through Reveal/Bytes. When you cannot guarantee no
+// further use of a pointer, use Close, which never repurposes the object.
+//
 // The finalizer is intentionally NOT cleared before pooling — see the
 // FINALIZER INVARIANT on secureValuePool. The object stays closed here, so
 // even if the runtime later finalizes an evicted pooled object, finalize()
@@ -407,6 +412,9 @@ func (sv *SecureValue) Masked() string {
 
 	// Build without fmt.Sprintf to avoid reflection and interface-boxing overhead.
 	// Format: "[SECURE:<N> bytes<lockStatus>]"
+	// Capacity arithmetic: 8 ("[SECURE:") + 19 (int64 digits) + 6 (" bytes")
+	// + 12 (longest lockStatus, " lock-failed") + 1 (']') = 46 ≤ 48 — grow
+	// buf if a longer lockStatus spelling is ever added.
 	var buf [48]byte
 	n := copy(buf[:], "[SECURE:")
 	n = len(strconv.AppendInt(buf[:n], int64(len(sv.data)), 10))
@@ -513,6 +521,10 @@ func newSecureMap() *secureMap {
 
 // shardMapLocked returns the shard's map, creating it on first use.
 // The caller must already hold shard.mu.
+//
+// No creation hint variant: setShardValues previously pre-sized fresh maps
+// for the batch insert paths and it measurably did not outperform Go's
+// native growth — see setShardValues.
 func shardMapLocked(shard *secureMapShard) map[string]*SecureValue {
 	if shard.values == nil {
 		shard.values = make(map[string]*SecureValue)
@@ -705,6 +717,9 @@ func (sm *secureMap) Has(key string) bool {
 // this read. sv.closed is atomic.Bool, so the Load is safe without sv.mu.
 // This eliminates one RLock/RUnlock pair per Get — the single largest CPU
 // hotspot identified by profiling (23.6% in atomic operations).
+// The invariant is pinned mechanically by TestLoader_ConcurrentSetTwoValueInvariant
+// (concurrent in-place reset vs lock-free read under -race): a writer added
+// outside shard.mu.Lock fails that test's race detector run.
 func (sm *secureMap) Get(key string) (string, bool) {
 	shard := sm.getShard(key)
 	shard.mu.RLock()
@@ -881,5 +896,18 @@ var _ EnvStorage = (*secureMap)(nil)
 //	data := sv.Bytes()
 //	defer env.ClearBytes(data)
 func ClearBytes(b []byte) {
-	clear(b) // Use builtin for efficient zeroing (Go 1.21+)
+	// SECURITY: volatile-style writes through unsafe.Pointer rather than the
+	// clear builtin, matching clearDataLocked's stance so the two wipes
+	// cannot be quoted against each other — the range stays [0, len) (unlike
+	// clearDataLocked's capacity-inclusive wipe) because a caller may hand
+	// in a sub-slice of a buffer it still owns. Today's compiler does not
+	// dead-store-eliminate either form; this is defense against future ones.
+	if len(b) == 0 {
+		return
+	}
+	p := unsafe.Pointer(&b[0])
+	for i := range b {
+		*(*byte)(unsafe.Add(p, i)) = 0
+	}
+	runtime.KeepAlive(b)
 }

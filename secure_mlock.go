@@ -21,8 +21,9 @@ import (
 //
 // Security Considerations:
 //   - On Unix systems, mlock() requires CAP_IPC_LOCK capability or root privileges
-//   - On Windows, VirtualLock() requires SE_LOCK_MEMORY_NAME privilege
-//   - If privileges are missing, the operation will fail silently (by default)
+//   - On Windows, VirtualLock() needs no special privilege; it is bounded by
+//     the process's minimum working-set size (see internal/mlock_windows.go)
+//   - If locking fails, the operation fails silently (by default)
 //   - Use SetMemoryLockStrict(true) to receive errors when locking fails
 //
 // Performance Impact:

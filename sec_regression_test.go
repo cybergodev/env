@@ -67,6 +67,59 @@ func TestSEC01_UnmarshalIntoDoesNotLeakValue(t *testing.T) {
 	}
 }
 
+// capturingAuditHandler records delivered events for assertions.
+type capturingAuditHandler struct {
+	events []AuditEvent
+}
+
+func (h *capturingAuditHandler) Log(e AuditEvent) error {
+	h.events = append(h.events, e)
+	return nil
+}
+
+func (h *capturingAuditHandler) Close() error { return nil }
+
+// TestSEC01_TypedGetterParseFailureDoesNotLeakValue pins the getter-boundary
+// invariant: a typed getter (GetInt, ...) failing to parse a value stored
+// under a sensitive key must surface the raw value nowhere — the getter
+// returns the default and discards the parse error (whose ValidationError
+// carries only content-masked text), and the audit Reason renders the error
+// text, which excludes .Value. This pin fails loudly if a future change
+// starts returning or logging the value; key-aware masking stays unnecessary
+// at this boundary.
+func TestSEC01_TypedGetterParseFailureDoesNotLeakValue(t *testing.T) {
+	const secret = "hunter2-supersecret"
+	handler := &capturingAuditHandler{}
+
+	cfg := DefaultConfig()
+	cfg.Filenames = nil
+	cfg.ComponentConfig.AuditEnabled = true
+	cfg.ComponentConfig.AuditHandler = handler
+	loader, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = loader.Close() }()
+
+	if err := loader.Set("DB_PASSWORD", secret); err != nil {
+		t.Fatalf("Set() error = %v", err)
+	}
+
+	if got := loader.GetInt("DB_PASSWORD", 42); got != 42 {
+		t.Errorf("GetInt = %d, want the default 42", got)
+	}
+	if got := GetSliceFrom[int](loader, "DB_PASSWORD"); got != nil {
+		t.Errorf("GetSliceFrom[int] = %v, want nil (elements fail to parse)", got)
+	}
+
+	for _, e := range handler.events {
+		if strings.Contains(e.Reason, secret) {
+			t.Errorf("audit event (action=%s key=%q) leaked the raw value: %q",
+				e.Action, e.Key, e.Reason)
+		}
+	}
+}
+
 // TestSEC02_UnmarshalMapYAMLTokenCap exercises the YAML token cap through
 // the public UnmarshalMap path. The line count is derived from
 // internal.HardMaxYAMLTokens so the pin cannot silently detach from the
@@ -83,15 +136,11 @@ func TestSEC02_UnmarshalMapYAMLTokenCap(t *testing.T) {
 	}
 }
 
-// TestSEC04_MaskSensitiveInStringMasksPatterns is a single wiring check for
-// the exported helper (key=value secret pairs are masked, not merely
-// truncated); the authoritative pattern matrix lives in internal
-// (TestSEC04_MaskInStringSanitizesPatterns).
-func TestSEC04_MaskSensitiveInStringMasksPatterns(t *testing.T) {
-	if got := MaskSensitiveInString("password=hunter2"); got != "password=[MASKED]" {
-		t.Errorf("MaskSensitiveInString = %q, want password=[MASKED]", got)
-	}
-}
+// (TestSEC04_MaskSensitiveInStringMasksPatterns was removed in the FIX-001
+// pass: its single assertion is the "masks secret pair" row of
+// TestSensitiveHelpersWiring in secure_test.go, which also pins the
+// truncation boundary; the authoritative pattern matrix lives in internal
+// as TestSEC04_MaskInStringSanitizesPatterns.)
 
 // TestSEC03_ExpansionFileOnly verifies the ExpansionFileOnly scope:
 // file-local references expand normally, while references that would fall
@@ -306,41 +355,9 @@ func TestSEC003_ZeroValueLoaderNoPanic(t *testing.T) {
 	if !l.IsClosed() {
 		t.Error("zero-value Loader should report IsClosed()=true (unusable)")
 	}
-	if err := l.Set("K", "v"); !errors.Is(err, ErrClosed) {
-		t.Errorf("Set on zero-value Loader: err = %v, want ErrClosed", err)
-	}
-	if err := l.Delete("K"); !errors.Is(err, ErrClosed) {
-		t.Errorf("Delete on zero-value Loader: err = %v, want ErrClosed", err)
-	}
-	if err := l.LoadFiles("x.env"); !errors.Is(err, ErrClosed) {
-		t.Errorf("LoadFiles on zero-value Loader: err = %v, want ErrClosed", err)
-	}
-	if err := l.Apply(); !errors.Is(err, ErrClosed) {
-		t.Errorf("Apply on zero-value Loader: err = %v, want ErrClosed", err)
-	}
-	if err := l.Validate(); !errors.Is(err, ErrClosed) {
-		t.Errorf("Validate on zero-value Loader: err = %v, want ErrClosed", err)
-	}
+	assertUnusableLoader(t, &l, "zero-value Loader")
 	if err := l.Close(); err != nil {
 		t.Errorf("Close on zero-value Loader: err = %v, want nil", err)
-	}
-	if v, ok := l.Lookup("K"); ok || v != "" {
-		t.Errorf("Lookup on zero-value Loader = (%q, %v), want (\"\", false)", v, ok)
-	}
-	if l.GetSecure("K") != nil {
-		t.Error("GetSecure on zero-value Loader should return nil")
-	}
-	if s := l.GetString("K", "dflt"); s != "dflt" {
-		t.Errorf("GetString on zero-value Loader = %q, want default", s)
-	}
-	if n := l.Len(); n != 0 {
-		t.Errorf("Len on zero-value Loader = %d, want 0", n)
-	}
-	if keys := l.Keys(); keys != nil {
-		t.Errorf("Keys on zero-value Loader = %v, want nil", keys)
-	}
-	if m := l.All(); m != nil {
-		t.Errorf("All on zero-value Loader = %v, want nil", m)
 	}
 	if got := GetSliceFrom[string](&l, "K"); got != nil {
 		t.Errorf("GetSliceFrom on zero-value Loader = %v, want nil", got)

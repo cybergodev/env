@@ -4,7 +4,7 @@
 
 ## Executive Summary
 
-The `env` library is designed from the ground up to be **fully thread-safe** for production use in high-concurrency environments. All public APIs are safe for concurrent access by multiple goroutines without requiring external synchronization.
+The `env` library is designed from the ground up to be **fully thread-safe** for production use in high-concurrency environments. All public APIs are safe for concurrent access by multiple goroutines without requiring external synchronization — the one exception being `YAMLDecoder`, which is deliberately single-goroutine (mirroring `yaml.v3`'s Decoder contract: `Decode`/`DecodeInto` and `Close` must not be called concurrently).
 
 ### Key Guarantees
 
@@ -331,10 +331,12 @@ loader, _ := env.New(cfg)
 defer loader.Close()
 ```
 
-### 3. Concurrent Access to Closed Loader
+### 3. Using a Loader After Close
 
 ```go
-// ❌ Undefined behavior
+// ❌ Logic error — behavior is defined (fail closed: getters return zero
+// values, state-changing methods return ErrClosed), but the values read
+// here are meaningless
 loader.Close()
 val := loader.GetString("KEY")  // Returns "" (zero value) after close
 
@@ -365,7 +367,7 @@ if !loader.IsClosed() {
 | `Set` (overwrite, no auto-apply) | Low | O(1) with read lock fast path |
 | `Set` (other configs) | Medium | O(1) with Lock |
 | `Delete` | Medium | O(1) with Lock |
-| `SetAll` | Low | Batch per shard |
+| `SetAll` (internal `secureMap` batch write, used by file loads) | Low | Batch per shard |
 
 ### Scalability
 

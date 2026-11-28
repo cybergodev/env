@@ -51,8 +51,11 @@ func ResolvePath(path string) []string {
 	}
 
 	// Pre-allocate result builder with estimated size
-	// Each part becomes uppercase and is joined with underscore
-	estimatedLen := len(path) + dotCount*2 // Account for potential case changes and separators
+	// ASCII uppercasing never changes byte length and the underscore form
+	// replaces each '.' with '_' 1:1 (length-neutral); the +2·dotCount
+	// headroom is consumed only by the bracket rendering further down
+	// (2 bytes per numeric index), not by this conversion.
+	estimatedLen := len(path) + dotCount*2
 
 	// Build converted key directly without intermediate slice
 	result := GetBuilder()

@@ -22,6 +22,16 @@ import (
 // Test Helpers
 // ============================================================================
 
+// buildComponentFactory is a test-only convenience wrapper around the
+// FileSystem-taking factory constructor: tests build factories without a
+// custom file system, so they pass the process default implicitly. It lives
+// in a _test.go file (rather than in factory.go) because no production code
+// path calls it — New and UnmarshalMapWithConfig always go through
+// buildComponentFactoryWithFS with an explicit FileSystem.
+func (c *Config) buildComponentFactory() *ComponentFactory {
+	return c.buildComponentFactoryWithFS(DefaultFileSystem)
+}
+
 // testFileSystem is a mock FileSystem for testing.
 type testFileSystem struct {
 	files       map[string]string
@@ -1185,6 +1195,46 @@ func TestLoader_Set_KeyRules(t *testing.T) {
 	})
 }
 
+// TestCustomValidator_KeysMapNotPooled pins the ownership handoff at the
+// custom-validator boundary: the uppercase-key set built for ValidateRequired
+// comes from the keys-to-upper pool and is returned (cleared, then reused by
+// an unrelated parse) the moment the call returns. User implementations are
+// handed a private copy, so one that retains the set still sees its keys
+// afterwards instead of the pool's recycled state.
+func TestCustomValidator_KeysMapNotPooled(t *testing.T) {
+	retaining := &retainingRequiredValidator{}
+	cfg := DefaultConfig()
+	cfg.CustomValidator = retaining
+	loader, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = loader.Close() }() // best-effort cleanup
+
+	if err := loader.Set("ALPHA", "1"); err != nil {
+		t.Fatalf("Set() error = %v", err)
+	}
+	if err := loader.Validate(); err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+	if !retaining.retained["ALPHA"] {
+		t.Errorf("retained keys = %v, want ALPHA still present after Validate returned (pooled map was recycled under the retained reference)", retaining.retained)
+	}
+}
+
+// retainingRequiredValidator is a custom Validator that retains the keys set
+// handed to ValidateRequired — the report/audit pattern the copy protects.
+type retainingRequiredValidator struct {
+	retained map[string]bool
+}
+
+func (v *retainingRequiredValidator) ValidateKey(key string) error     { return nil }
+func (v *retainingRequiredValidator) ValidateValue(value string) error { return nil }
+func (v *retainingRequiredValidator) ValidateRequired(keys map[string]bool) error {
+	v.retained = keys
+	return nil
+}
+
 // recordingKeyValidator is a custom Validator (no ValidateSetKey capability)
 // that records whether ValidateKey was invoked.
 type recordingKeyValidator struct {
@@ -1479,132 +1529,63 @@ func TestLoader_LoadTime(t *testing.T) {
 // Closed Loader Behavior Tests (Table-Driven)
 // ============================================================================
 
-func TestLoader_ClosedBehavior(t *testing.T) {
-	tests := []struct {
-		name      string
-		operation string
-		testFunc  func(t *testing.T, loader *Loader)
+// assertUnusableLoader pins the shared fail-closed matrix of an unusable
+// Loader — nil receiver, zero value, or closed: state-changing methods
+// return ErrClosed and getters return zero values instead of panicking.
+// The three callers (TestLoader_ClosedBehavior, TestSEC003_ZeroValueLoader-
+// NoPanic, TestLoader_NilMethodCalls) deliberately construct the Loader
+// through different guards and add their construction-specific rows on top.
+func assertUnusableLoader(t *testing.T, l *Loader, label string) {
+	t.Helper()
+	for _, call := range []struct {
+		name string
+		fn   func() error
 	}{
-		{
-			name:      "LoadFiles",
-			operation: "LoadFiles",
-			testFunc: func(t *testing.T, loader *Loader) {
-				if err := loader.LoadFiles(".env"); !errors.Is(err, ErrClosed) {
-					t.Errorf("LoadFiles() error = %v, want ErrClosed", err)
-				}
-			},
-		},
-		{
-			name:      "Apply",
-			operation: "Apply",
-			testFunc: func(t *testing.T, loader *Loader) {
-				if err := loader.Apply(); !errors.Is(err, ErrClosed) {
-					t.Errorf("Apply() error = %v, want ErrClosed", err)
-				}
-			},
-		},
-		{
-			name:      "GetSecure",
-			operation: "GetSecure",
-			testFunc: func(t *testing.T, loader *Loader) {
-				sv := loader.GetSecure("KEY")
-				if sv != nil {
-					t.Errorf("GetSecure() on closed loader = %v, want nil", sv)
-				}
-			},
-		},
-		{
-			name:      "Lookup",
-			operation: "Lookup",
-			testFunc: func(t *testing.T, loader *Loader) {
-				value, ok := loader.Lookup("KEY")
-				if ok {
-					t.Error("Lookup() on closed loader ok = true, want false")
-				}
-				if value != "" {
-					t.Errorf("Lookup() = %q, want \"\" (zero value on closed loader)", value)
-				}
-			},
-		},
-		{
-			name:      "Set",
-			operation: "Set",
-			testFunc: func(t *testing.T, loader *Loader) {
-				if err := loader.Set("KEY", "value"); !errors.Is(err, ErrClosed) {
-					t.Errorf("Set() error = %v, want ErrClosed", err)
-				}
-			},
-		},
-		{
-			name:      "Delete",
-			operation: "Delete",
-			testFunc: func(t *testing.T, loader *Loader) {
-				if err := loader.Delete("KEY"); !errors.Is(err, ErrClosed) {
-					t.Errorf("Delete() error = %v, want ErrClosed", err)
-				}
-			},
-		},
-		{
-			name:      "Keys",
-			operation: "Keys",
-			testFunc: func(t *testing.T, loader *Loader) {
-				keys := loader.Keys()
-				if keys != nil {
-					t.Errorf("Keys() on closed loader = %v, want nil", keys)
-				}
-			},
-		},
-		{
-			name:      "All",
-			operation: "All",
-			testFunc: func(t *testing.T, loader *Loader) {
-				all := loader.All()
-				if all != nil {
-					t.Errorf("All() on closed loader = %v, want nil", all)
-				}
-			},
-		},
-		{
-			name:      "Len",
-			operation: "Len",
-			testFunc: func(t *testing.T, loader *Loader) {
-				if loader.Len() != 0 {
-					t.Errorf("Len() on closed loader = %d, want 0", loader.Len())
-				}
-			},
-		},
-		{
-			name:      "ParseInto",
-			operation: "ParseInto",
-			testFunc: func(t *testing.T, loader *Loader) {
-				var target struct{}
-				if err := loader.ParseInto(&target); !errors.Is(err, ErrClosed) {
-					t.Errorf("ParseInto() error = %v, want ErrClosed", err)
-				}
-			},
-		},
-		{
-			name:      "Validate",
-			operation: "Validate",
-			testFunc: func(t *testing.T, loader *Loader) {
-				if err := loader.Validate(); !errors.Is(err, ErrClosed) {
-					t.Errorf("Validate() error = %v, want ErrClosed", err)
-				}
-			},
-		},
+		{"Set", func() error { return l.Set("K", "v") }},
+		{"Delete", func() error { return l.Delete("K") }},
+		{"LoadFiles", func() error { return l.LoadFiles("x.env") }},
+		{"Apply", func() error { return l.Apply() }},
+		{"Validate", func() error { return l.Validate() }},
+	} {
+		if err := call.fn(); !errors.Is(err, ErrClosed) {
+			t.Errorf("%s: %s = %v, want ErrClosed", label, call.name, err)
+		}
 	}
+	if v, ok := l.Lookup("K"); ok || v != "" {
+		t.Errorf("%s: Lookup = (%q, %v), want (\"\", false)", label, v, ok)
+	}
+	if sv := l.GetSecure("K"); sv != nil {
+		t.Errorf("%s: GetSecure = %v, want nil", label, sv)
+	}
+	if s := l.GetString("K", "dflt"); s != "dflt" {
+		t.Errorf("%s: GetString = %q, want the default", label, s)
+	}
+	if n := l.Len(); n != 0 {
+		t.Errorf("%s: Len = %d, want 0", label, n)
+	}
+	if keys := l.Keys(); keys != nil {
+		t.Errorf("%s: Keys = %v, want nil", label, keys)
+	}
+	if m := l.All(); m != nil {
+		t.Errorf("%s: All = %v, want nil", label, m)
+	}
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := DefaultConfig()
-			loader, err := New(cfg)
-			if err != nil {
-				t.Fatalf("New() error = %v", err)
-			}
-			_ = loader.Close() // best-effort cleanup
+// TestLoader_ClosedBehavior pins the closed Loader's fail-closed contract
+// (the closed-flag guard path in enterRead/enterWrite): the shared
+// unusable-Loader matrix plus ParseInto's read-lock ErrClosed.
+func TestLoader_ClosedBehavior(t *testing.T) {
+	cfg := DefaultConfig()
+	loader, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	_ = loader.Close() // best-effort cleanup
 
-			tt.testFunc(t, loader)
-		})
+	assertUnusableLoader(t, loader, "closed Loader")
+	var target struct{}
+	if err := loader.ParseInto(&target); !errors.Is(err, ErrClosed) {
+		t.Errorf("ParseInto() error = %v, want ErrClosed", err)
 	}
 }
 
@@ -3329,12 +3310,19 @@ func TestScannerBufferPool_Boundary(t *testing.T) {
 	})
 
 	t.Run("unexpected pool type falls back to a fresh buffer", func(t *testing.T) {
-		scannerBufferPool.Put(new(int)) // poison the pool with a foreign type
+		// Drain the P-local slot first: the previous subtest returned a legal
+		// buffer, and a Get that finds it never reaches the fallback. With the
+		// slot empty, the poison below is what the next Get observes.
+		held := getScannerBuffer()
+		for i := 0; i < 4; i++ { // private slot + shared queue, same idiom as the audit/builder pools
+			scannerBufferPool.Put(new(int))
+		}
 		buf := getScannerBuffer()
 		if cap(*buf) != 64*1024 {
 			t.Errorf("fallback buffer capacity = %d, want %d", cap(*buf), 64*1024)
 		}
-		putScannerBuffer(buf, 0) // restore a well-typed buffer to the pool (nothing was dirtied)
+		putScannerBuffer(buf, 0)  // restore a well-typed buffer to the pool (nothing was dirtied)
+		putScannerBuffer(held, 0) // the drained legal buffer re-enters clean
 	})
 
 	t.Run("used region is cleared, tail is not", func(t *testing.T) {
@@ -3681,5 +3669,143 @@ func TestLoadFiles_WrappedNotExistSkipped(t *testing.T) {
 
 	if err := loader.LoadFiles("ghost.env"); err != nil {
 		t.Errorf("LoadFiles() = %v, want wrapped not-exist skipped", err)
+	}
+}
+
+// TestLoadFiles_PrefixNoOverwriteAuditSkip pins auditLoadDecision's skipped
+// arm through the prefix slow path: with OverwriteExisting disabled and a
+// Prefix configured, a key already present from an earlier file logs
+// "skipped (no overwrite)" instead of "loaded", non-prefixed keys never
+// enter the store, and the first file's value survives the second file.
+func TestLoadFiles_PrefixNoOverwriteAuditSkip(t *testing.T) {
+	fs := newTestFileSystem()
+	fs.files["one.env"] = "APP_DUP=first\nAPP_ONLY=1\n"
+	fs.files["two.env"] = "APP_DUP=second\nOTHER=x\n"
+
+	handler := &capturingAuditHandler{}
+	cfg := DefaultConfig()
+	cfg.Filenames = nil
+	cfg.Prefix = "app_" // matches APP_DUP/APP_ONLY, filters OTHER
+	cfg.OverwriteExisting = false
+	cfg.AuditEnabled = true
+	cfg.AuditHandler = handler
+	cfg.FileSystem = fs
+	loader, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = loader.Close() }()
+
+	if err := loader.LoadFiles("one.env", "two.env"); err != nil {
+		t.Fatalf("LoadFiles() error = %v", err)
+	}
+	if v, ok := loader.Lookup("APP_DUP"); !ok || v != "first" {
+		t.Errorf("APP_DUP = (%q, %v), want the first file's value", v, ok)
+	}
+	if _, ok := loader.Lookup("APP_ONLY"); !ok {
+		t.Error("APP_ONLY missing from the first file")
+	}
+	if _, ok := loader.Lookup("OTHER"); ok {
+		t.Error("OTHER leaked past the prefix filter")
+	}
+
+	skipped := false
+	for _, e := range handler.events {
+		if e.Action == ActionSet && e.Key == "APP_DUP" && e.Reason == "skipped (no overwrite)" {
+			skipped = true
+		}
+	}
+	if !skipped {
+		t.Error("no \"skipped (no overwrite)\" audit event for the duplicate key under the prefix filter")
+	}
+}
+
+// basicCapValidator is a minimal custom validator exposing only the baseline
+// value-check capability the Loader probes when the ValidateValues switch is
+// off (setKeyValidator is deliberately absent: keys take the plain
+// ValidateKey fallback). The baseline rejects values containing a control
+// byte, mirroring the built-in ValidateValueBasic contract.
+type basicCapValidator struct {
+	basicErr error
+}
+
+func (b *basicCapValidator) ValidateKey(key string) error     { return nil }
+func (b *basicCapValidator) ValidateValue(value string) error { return nil }
+func (b *basicCapValidator) ValidateRequired(keys map[string]bool) error {
+	return nil
+}
+
+// ValidateValueBasic is the capability validateSetKV falls back to when
+// ValidateValues is disabled — the baseline (length, control characters)
+// must still apply to programmatic Set.
+func (b *basicCapValidator) ValidateValueBasic(value string) error {
+	if strings.ContainsRune(value, '\x01') {
+		return b.basicErr
+	}
+	return nil
+}
+
+// TestSet_BasicValueValidationWhenSwitchOff pins validateSetKV's baseline
+// arm: with a custom validator carrying the ValidateValueBasic capability
+// and ValidateValues=false, Set still rejects values the baseline refuses
+// (custom validators WITHOUT the capability keep the no-check behavior).
+func TestSet_BasicValueValidationWhenSwitchOff(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Filenames = nil
+	cfg.CustomValidator = &basicCapValidator{basicErr: errors.New("baseline rejects control bytes")}
+	cfg.ValidateValues = false
+	loader, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = loader.Close() }()
+
+	if err := loader.Set("KEY", "a\x01b"); err == nil {
+		t.Error("Set(control byte) = nil error, want the baseline value error")
+	}
+	if err := loader.Set("KEY", "fine"); err != nil {
+		t.Errorf("Set(fine) error = %v, want nil", err)
+	}
+}
+
+// closeErrHandler wraps the capturing handler with a failing Close, so the
+// owned factory's Close reports an error during cleanup-on-error. The
+// closeCalled flag makes the cleanup path observable: the audit-stream log
+// of the close failure is best-effort into an auditor its own Close just
+// disabled, so the event is dropped by construction — the observable
+// contract is the Close being reached and the original error surviving.
+type closeErrHandler struct {
+	capturingAuditHandler
+	closeCalled bool
+}
+
+func (h *closeErrHandler) Close() error {
+	h.closeCalled = true
+	return errors.New("close boom")
+}
+
+// TestNew_CleanupCloseFailurePreservesLoadError pins cleanupOnError's
+// close-failure branch: when auto-load fails during New (FailOnMissingFile)
+// and the owned factory's Close also fails (audit handler Close error),
+// cleanup still runs the factory teardown AND New reports the ORIGINAL load
+// error — the close failure must not mask it.
+func TestNew_CleanupCloseFailurePreservesLoadError(t *testing.T) {
+	handler := &closeErrHandler{}
+	cfg := DefaultConfig()
+	cfg.Filenames = []string{"missing.env"}
+	cfg.FailOnMissingFile = true
+	cfg.AuditEnabled = true
+	cfg.AuditHandler = handler
+	cfg.FileSystem = newTestFileSystem() // empty: the file is missing
+
+	loader, err := New(cfg)
+	if err == nil || !errors.Is(err, ErrFileNotFound) {
+		t.Fatalf("New() error = %v, want the load error wrapping ErrFileNotFound (not masked by the close failure)", err)
+	}
+	if loader != nil {
+		_ = loader.Close()
+	}
+	if !handler.closeCalled {
+		t.Error("factory teardown during cleanup never reached the audit handler's Close")
 	}
 }

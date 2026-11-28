@@ -28,6 +28,12 @@ func TestIsKey(t *testing.T) {
 		{"COOKIE_SECRET", true},
 		{"PASSPHRASE", true},
 
+		// PIN: AUTHORIZATION classifies as a key, not only as a sanitize
+		// "authorization=" form — previously MaskValue("AUTHORIZATION",
+		// token) took the truncating branch while TOKEN got [MASKED].
+		{"AUTHORIZATION", true},
+		{"PROXY_AUTHORIZATION", true},
+
 		// SECURITY: DATABASE_URL is now considered sensitive because
 		// it typically contains credentials (e.g., postgresql://user:password@host/db)
 		{"DATABASE_URL", true},
@@ -140,6 +146,16 @@ func TestMaskValue(t *testing.T) {
 			value:      "Server=db;Pwd=hunter2;Extra=1",
 			contains:   "[MASKED]",
 			notContain: "hunter2",
+		},
+		{
+			// PIN: an Authorization header value masks in full instead of
+			// exposing the bearer token's first ~17 characters through the
+			// truncating branch.
+			name:       "authorization header value fully masked",
+			key:        "AUTHORIZATION",
+			value:      "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+			contains:   "MASKED",
+			notContain: "eyJhbGciOiJIUzI1NiIs",
 		},
 	}
 
@@ -256,126 +272,164 @@ func TestPatternsList(t *testing.T) {
 			t.Errorf("Pattern %q should be uppercase", pattern)
 		}
 	}
-}
 
-// TestSanitizeForLog_NonASCIIAlignment verifies pattern indices stay aligned
-// with the original string when it contains non-ASCII characters whose
-// lowercased form has a different byte length. Regression test: matching ran
-// on a strings.ToLower copy, and characters like U+023A (2 bytes -> 3 bytes
-// lowercased) shifted the computed index past len(s), silently skipping the
-// replacement and leaking the secret.
-func TestSanitizeForLog_NonASCIIAlignment(t *testing.T) {
-	// U+023A (LATIN CAPITAL LETTER A WITH STROKE) grows under ToLower.
-	expand := strings.Repeat("Ⱥ", 20) + "password=supersecret tail"
-	if out := SanitizeForLog(expand); strings.Contains(out, "supersecret") {
-		t.Errorf("SanitizeForLog() leaked secret with length-expanding runes: %q", out)
-	}
-
-	// U+0130 (LATIN CAPITAL LETTER I WITH DOT ABOVE) shrinks under ToLower.
-	shrink := strings.Repeat("İ", 20) + "token=abc123xyz more"
-	if out := SanitizeForLog(shrink); strings.Contains(out, "abc123xyz") {
-		t.Errorf("SanitizeForLog() leaked secret with length-shrinking runes: %q", out)
-	}
-
-	// Pure ASCII behavior is unchanged.
-	if out := SanitizeForLog("user=bob Password=hunter2"); !strings.Contains(out, "[MASKED]") || strings.Contains(out, "hunter2") {
-		t.Errorf("SanitizeForLog() = %q, want masked password", out)
+	// PIN: the derived equals-form list carries no duplicate entries — a
+	// hand-appended extra that Patterns already derives (the former pwd=)
+	// made every SanitizeForLog call scan and record the same region twice.
+	seen := make(map[string]bool, len(sanitizeEqualsPatterns))
+	for _, p := range sanitizeEqualsPatterns {
+		if seen[p] {
+			t.Errorf("sanitizeEqualsPatterns contains duplicate %q", p)
+		}
+		seen[p] = true
 	}
 }
 
-// TestSanitizeForLog_ColonAndBearerForms pins the GEN-001 mask extension:
-// colon-separated pairs (YAML/plain text), the authorization=/pwd= equals
-// forms, and the "Bearer <token>" scheme are masked with the same key list
-// as the shell-style key=value form. Colon forms skip horizontal whitespace
-// before the value so canonical YAML ("password: hunter2") masks too.
-func TestSanitizeForLog_ColonAndBearerForms(t *testing.T) {
-	tests := []struct {
-		name  string
-		input string
-		want  string
-	}{
-		{"yaml pair with space", "db:\n  password: hunter2\n", "db:\n  password: [MASKED]\n"},
-		{"yaml pair indented with tab", "password:\thunter2", "password:\t[MASKED]"},
-		{"compact colon pair", "token:abc123", "token:[MASKED]"},
-		{"api key colon form", "api_key: sk-1234567890", "api_key: [MASKED]"},
-		{"authorization equals form masks scheme", "authorization=Bearer", "authorization=[MASKED]"},
-		{"pwd in connection string", "Server=db;Pwd=hunter2", "Server=db;Pwd=[MASKED]"},
-		// The value-boundary extension (GEN-001) masks the whole remainder
-		// as one region — "Bearer" and the token alike — instead of two
-		// adjacent masks split at the space.
-		{"bearer scheme masks the token", "Authorization: Bearer eyJhbGciOi", "Authorization: [MASKED]"},
-		{"non-sensitive colon pairs untouched", "host: localhost:5432", "host: localhost:5432"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := SanitizeForLog(tt.input); got != tt.want {
-				t.Errorf("SanitizeForLog(%q) = %q, want %q", tt.input, got, tt.want)
-			}
-		})
-	}
-}
+// TestSanitizeForLog_Forms pins the masked-region grammar in one suite,
+// one subtest per behavior class:
+//
+//   - non-ASCII alignment: pattern indices stay aligned with the original
+//     string when a character's lowercased form has a different byte length
+//     (U+023A grows, U+0130 shrinks — matching on a ToLower copy previously
+//     shifted indices past len(s) and leaked the secret);
+//   - colon/bearer forms (GEN-001): colon-separated pairs, the
+//     authorization=/pwd= equals forms, and "Bearer <token>" mask with the
+//     same key list as the shell-style form; colon forms skip horizontal
+//     whitespace before the value;
+//   - multi-word values (GEN-001 value-boundary fix): a secret containing
+//     spaces masks in full, quoted values mask through the closing quote,
+//     and the next key=value pair still starts a new region;
+//   - whitespace-separated forms: "key : value" / "key = value" layouts —
+//     exactly the shape a rejected .env line carries — mask too; prose that
+//     merely mentions a sensitive word stays visible;
+//   - hyphenated keys: the structured key space admits '-' while Patterns
+//     are '_'-compound, so api-key / credit-card mask like their underscore
+//     spellings.
+func TestSanitizeForLog_Forms(t *testing.T) {
+	t.Run("non-ASCII index alignment", func(t *testing.T) {
+		// U+023A (LATIN CAPITAL LETTER A WITH STROKE) grows under ToLower.
+		expand := strings.Repeat("Ⱥ", 20) + "password=supersecret tail"
+		if out := SanitizeForLog(expand); strings.Contains(out, "supersecret") {
+			t.Errorf("SanitizeForLog() leaked secret with length-expanding runes: %q", out)
+		}
 
-// TestSanitizeForLog_MultiWordValues pins the GEN-001 value-boundary fix:
-// a secret containing spaces must be masked in full, quoted values mask
-// through the closing quote, and the next key=value pair still starts a new
-// region instead of being swallowed by the mask.
-func TestSanitizeForLog_MultiWordValues(t *testing.T) {
-	tests := []struct {
-		name  string
-		input string
-		want  string
-	}{
-		{"unquoted multi-word secret fully masked",
-			"password=my secret phrase", "password=[MASKED]"},
-		{"double-quoted value masks through closing quote",
-			`password="my secret phrase"`, "password=[MASKED]"},
-		{"single-quoted value masks through closing quote",
-			"password='two words'", "password=[MASKED]"},
-		{"next pair starts a new region",
-			"password=my secret token=abc", "password=[MASKED] token=[MASKED]"},
-		{"colon pair after multi-word value",
-			"password=my secret host: localhost", "password=[MASKED] host: localhost"},
-		{"interior equals stay inside the mask",
-			"password=a=b", "password=[MASKED]"},
-		{"url with colon inside value stays masked",
-			"secret=http://example.com path", "secret=[MASKED]"},
-		{"yaml colon form with multi-word value",
-			"apikey: three word key", "apikey: [MASKED]"},
-		{"unterminated quote masks to end of line",
-			"password='never closed\nnext line", "password=[MASKED]\nnext line"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := SanitizeForLog(tt.input); got != tt.want {
-				t.Errorf("SanitizeForLog(%q) = %q, want %q", tt.input, got, tt.want)
-			}
-		})
-	}
-}
+		// U+0130 (LATIN CAPITAL LETTER I WITH DOT ABOVE) shrinks under ToLower.
+		shrink := strings.Repeat("İ", 20) + "token=abc123xyz more"
+		if out := SanitizeForLog(shrink); strings.Contains(out, "abc123xyz") {
+			t.Errorf("SanitizeForLog() leaked secret with length-shrinking runes: %q", out)
+		}
 
-// TestIndexFoldASCII pins the direct contract of the ASCII folding index:
-// offsets refer to the original string, a negative start offset is clamped
-// to 0, and non-ASCII bytes never match.
-func TestIndexFoldASCII(t *testing.T) {
-	tests := []struct {
-		name    string
-		s       string
-		pattern string
-		from    int
-		want    int
-	}{
-		{"match at start", "abc", "a", 0, 0},
-		{"match after offset", "abcbd", "b", 2, 3},
-		{"case folds", "aBc", "abc", 0, 0},
-		{"negative from is clamped to zero", "abc", "b", -1, 1},
-		{"no match", "abc", "d", 0, -1},
-		{"non-ascii bytes skipped, later ascii still matches", "Ωbc", "bc", 0, 2},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := indexFoldASCII(tt.s, tt.pattern, tt.from); got != tt.want {
-				t.Errorf("indexFoldASCII(%q, %q, %d) = %d, want %d", tt.s, tt.pattern, tt.from, got, tt.want)
-			}
-		})
-	}
+		// Pure ASCII behavior is unchanged.
+		if out := SanitizeForLog("user=bob Password=hunter2"); !strings.Contains(out, "[MASKED]") || strings.Contains(out, "hunter2") {
+			t.Errorf("SanitizeForLog() = %q, want masked password", out)
+		}
+	})
+
+	t.Run("colon, equals and bearer forms", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{"yaml pair with space", "db:\n  password: hunter2\n", "db:\n  password: [MASKED]\n"},
+			{"yaml pair indented with tab", "password:\thunter2", "password:\t[MASKED]"},
+			{"compact colon pair", "token:abc123", "token:[MASKED]"},
+			{"api key colon form", "api_key: sk-1234567890", "api_key: [MASKED]"},
+			{"authorization equals form masks scheme", "authorization=Bearer", "authorization=[MASKED]"},
+			{"pwd in connection string", "Server=db;Pwd=hunter2", "Server=db;Pwd=[MASKED]"},
+			// The value-boundary extension masks the whole remainder as one
+			// region — "Bearer" and the token alike — instead of two adjacent
+			// masks split at the space.
+			{"bearer scheme masks the token", "Authorization: Bearer eyJhbGciOi", "Authorization: [MASKED]"},
+			{"non-sensitive colon pairs untouched", "host: localhost:5432", "host: localhost:5432"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				if got := SanitizeForLog(tt.input); got != tt.want {
+					t.Errorf("SanitizeForLog(%q) = %q, want %q", tt.input, got, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("multi-word and quoted values", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{"unquoted multi-word secret fully masked",
+				"password=my secret phrase", "password=[MASKED]"},
+			{"double-quoted value masks through closing quote",
+				`password="my secret phrase"`, "password=[MASKED]"},
+			{"single-quoted value masks through closing quote",
+				"password='two words'", "password=[MASKED]"},
+			{"next pair starts a new region",
+				"password=my secret token=abc", "password=[MASKED] token=[MASKED]"},
+			{"colon pair after multi-word value",
+				"password=my secret host: localhost", "password=[MASKED] host: localhost"},
+			{"interior equals stay inside the mask",
+				"password=a=b", "password=[MASKED]"},
+			{"url with colon inside value stays masked",
+				"secret=http://example.com path", "secret=[MASKED]"},
+			{"yaml colon form with multi-word value",
+				"apikey: three word key", "apikey: [MASKED]"},
+			{"unterminated quote masks to end of line",
+				"password='never closed\nnext line", "password=[MASKED]\nnext line"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				if got := SanitizeForLog(tt.input); got != tt.want {
+					t.Errorf("SanitizeForLog(%q) = %q, want %q", tt.input, got, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("whitespace-separated forms", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{"colon with spaces", "password : hunter2", "password : [MASKED]"},
+			{"equals with spaces", "password = hunter2", "password = [MASKED]"},
+			{"tab separated", "token\t=\tabc123", "token\t=\t[MASKED]"},
+			{"rejected env line prefix", "no separator, line skipped: password : hunter2",
+				"no separator, line skipped: password : [MASKED]"},
+			{"multi-word value", "password : my secret phrase", "password : [MASKED]"},
+			{"quoted value", "password : 'abc def'", "password : [MASKED]"},
+			{"next pair boundary", "password : a=b", "password : [MASKED]"},
+			{"preserves following line", "password : hunter2\nnext: value", "password : [MASKED]\nnext: value"},
+			{"prose without separator untouched", "the password is strong", "the password is strong"},
+			{"non-sensitive key untouched", "host : localhost", "host : localhost"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				if got := SanitizeForLog(tt.input); got != tt.want {
+					t.Errorf("SanitizeForLog(%q) = %q, want %q", tt.input, got, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("hyphenated keys", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			input string
+			want  string
+		}{
+			{"hyphen equals form", "api-key=sk-1234567890", "api-key=[MASKED]"},
+			{"hyphen colon form", "public-key: MIIBIjANBg", "public-key: [MASKED]"},
+			{"hyphen colon with space", "credit-card : 4111 1111 1111 1111", "credit-card : [MASKED]"},
+			{"underscore forms unchanged", "api_key=sk-1234567890", "api_key=[MASKED]"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				if got := SanitizeForLog(tt.input); got != tt.want {
+					t.Errorf("SanitizeForLog(%q) = %q, want %q", tt.input, got, tt.want)
+				}
+			})
+		}
+	})
 }

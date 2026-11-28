@@ -21,12 +21,3 @@ type VariableExpander interface {
 type AuditLogger interface {
 	LogError(action Action, key, errMsg string) error
 }
-
-// Type aliases for backward compatibility with existing internal code.
-// New code should use the canonical names (KeyValidator, ValueValidator, etc.) directly.
-type (
-	LineKeyValidator   = KeyValidator
-	LineValueValidator = ValueValidator
-	LineExpander       = VariableExpander
-	LineAuditLogger    = AuditLogger
-)

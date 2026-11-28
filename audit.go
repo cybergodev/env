@@ -52,13 +52,21 @@ type JSONAuditHandler = internal.JSONHandler
 // NewJSONAuditHandler creates a new JSONAuditHandler that writes audit events
 // as JSON lines to the provided writer.
 //
+// OWNERSHIP: the handler takes ownership of w — Loader.Close (and
+// YAMLDecoder.Close) close it, so pass a dedicated file handle, never a
+// shared stream like os.Stdout/os.Stderr. The one-shot parse APIs
+// (UnmarshalMapWithConfig, UnmarshalYAMLDocumentsWithConfig) never close it.
+// MASKING: the Auditor masks event keys before delivery; events constructed
+// directly and logged through Log bypass that masking and are written as-is.
+//
 // Example:
 //
-//	handler := env.NewJSONAuditHandler(os.Stdout)
+//	f, _ := os.OpenFile("audit.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+//	handler := env.NewJSONAuditHandler(f)
 //	cfg := env.DefaultConfig()
 //	cfg.ComponentConfig.AuditHandler = handler
 //	cfg.ComponentConfig.AuditEnabled = true
-//	loader, _ := env.New(cfg)
+//	loader, _ := env.New(cfg) // loader.Close() also closes f
 func NewJSONAuditHandler(w io.Writer) *JSONAuditHandler {
 	return internal.NewJSONHandler(w)
 }
@@ -68,6 +76,9 @@ type LogAuditHandler = internal.LogHandler
 
 // NewLogAuditHandler creates a new LogAuditHandler that writes audit events
 // using the standard log package.
+//
+// MASKING: the Auditor masks event keys before delivery; events constructed
+// directly and logged through Log bypass that masking and are written as-is.
 //
 // Example:
 //

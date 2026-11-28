@@ -69,6 +69,38 @@ func TestFlattenJSON(t *testing.T) {
 			wantJSONErr: true,
 		},
 		{
+			// An empty object key has no storable flat name: at the root a
+			// scalar entry would silently vanish and a map entry's children
+			// would merge into the root namespace. Rejected loudly, matching
+			// the YAML parser's empty-mapping-key rejection.
+			name:        "root empty key scalar rejects document",
+			input:       `{"": "v"}`,
+			cfg:         defaultJSONCfg(),
+			wantErr:     true,
+			wantJSONErr: true,
+		},
+		{
+			name:        "root empty key map rejects document",
+			input:       `{"": {"a": 1}}`,
+			cfg:         defaultJSONCfg(),
+			wantErr:     true,
+			wantJSONErr: true,
+		},
+		{
+			name:        "root empty key array rejects document",
+			input:       `{"": ["x"]}`,
+			cfg:         defaultJSONCfg(),
+			wantErr:     true,
+			wantJSONErr: true,
+		},
+		{
+			name:        "nested empty key rejects document",
+			input:       `{"a": {"": 1}}`,
+			cfg:         defaultJSONCfg(),
+			wantErr:     true,
+			wantJSONErr: true,
+		},
+		{
 			name:        "duplicate-key error policy pre-scan rejects",
 			input:       `{"KEY": 1, "KEY": 2}`,
 			cfg:         dupError,
@@ -454,6 +486,41 @@ func TestFlattenJSON(t *testing.T) {
 }
 
 // ============================================================================
+// Empty-Key Rejection Tests (JSON)
+// ============================================================================
+
+// TestFlattenJSON_EmptyKeyMessage pins the empty-key error wording, the
+// location context (root vs under a named parent), and the JSONError typing,
+// so the rejection cannot regress into a silent drop or re-parenting.
+func TestFlattenJSON_EmptyKeyMessage(t *testing.T) {
+	_, err := FlattenJSON([]byte(`{"": "v"}`), defaultJSONCfg())
+	if err == nil {
+		t.Fatal(`FlattenJSON({"": "v"}) error = nil, want empty-key rejection`)
+	}
+	var jsonErr *JSONError
+	if !errors.As(err, &jsonErr) {
+		t.Fatalf("error type = %T, want *JSONError", err)
+	}
+	if msg := err.Error(); !strings.Contains(msg, `empty object key at the document root`) {
+		t.Errorf("root error = %q, want the document-root location", msg)
+	}
+
+	_, err = FlattenJSON([]byte(`{"a": {"": 1}}`), defaultJSONCfg())
+	if err == nil {
+		t.Fatal(`FlattenJSON({"a": {"": 1}}) error = nil, want empty-key rejection`)
+	}
+	if !errors.As(err, &jsonErr) {
+		t.Fatalf("error type = %T, want *JSONError", err)
+	}
+	if jsonErr.Path != "A" {
+		t.Errorf("nested error Path = %q, want the parent flat key %q", jsonErr.Path, "A")
+	}
+	if msg := err.Error(); !strings.Contains(msg, `empty object key under "A"`) {
+		t.Errorf("nested error = %q, want the under-parent location", msg)
+	}
+}
+
+// ============================================================================
 // buildKey Tests (JSON)
 // ============================================================================
 
@@ -523,60 +590,59 @@ func TestBuildArrayIndex_JSON(t *testing.T) {
 // Depth Propagation, Pre-Scanner & Default-Branch Coverage
 // ============================================================================
 
-// TestFlattenJSON_DepthErrorPropagation pins the fail-late depth contract:
-// inputs whose bracket nesting passes the conservative pre-scan but whose
-// value depth still reaches MaxDepth must surface a *JSONError from
-// flattenValue, propagated through the container loops back to FlattenJSON.
-func TestFlattenJSON_DepthErrorPropagation(t *testing.T) {
-	tests := []struct {
-		name  string
-		input string
-	}{
-		{"error propagates through map loops", `{"a":{"b":1}}`},
-		{"error propagates through array loops", `[["x"]]`},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg := defaultJSONCfg()
-			cfg.MaxDepth = 2
-			_, err := FlattenJSON([]byte(tt.input), cfg)
-			if err == nil {
-				t.Fatalf("FlattenJSON(%s) error = nil, want depth error", tt.input)
-			}
-			var jsonErr *JSONError
-			if !errors.As(err, &jsonErr) {
-				t.Errorf("error = %T, want *JSONError", err)
-			}
-		})
-	}
-}
+// TestFlattenJSON_EdgeCases pins the flatten boundary shapes in one suite:
+// depth errors propagate out of both container loop shapes as *JSONError,
+// nil input is not an error (it yields an empty map like an empty byte
+// slice), and whitespace-only input flattens to an empty map like an empty
+// file instead of surfacing a JSON syntax error (the GEN-001 consistency
+// fix — the .env and YAML paths already treated whitespace-only input as
+// empty).
+func TestFlattenJSON_EdgeCases(t *testing.T) {
+	t.Run("depth error propagation", func(t *testing.T) {
+		tests := []struct {
+			name  string
+			input string
+		}{
+			{"error propagates through map loops", `{"a":{"b":1}}`},
+			{"error propagates through array loops", `[["x"]]`},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg := defaultJSONCfg()
+				cfg.MaxDepth = 2
+				_, err := FlattenJSON([]byte(tt.input), cfg)
+				if err == nil {
+					t.Fatalf("FlattenJSON(%s) error = nil, want depth error", tt.input)
+				}
+				var jsonErr *JSONError
+				if !errors.As(err, &jsonErr) {
+					t.Errorf("error = %T, want *JSONError", err)
+				}
+			})
+		}
+	})
 
-// TestFlattenJSON_NilInput pins the len==0 branch (json_flatten.go): nil
-// input is not an error — it yields an empty map, like an empty byte slice.
-func TestFlattenJSON_NilInput(t *testing.T) {
-	result, err := FlattenJSON(nil, defaultJSONCfg())
-	if err != nil {
-		t.Fatalf("FlattenJSON(nil) error = %v, want nil", err)
-	}
-	if len(result) != 0 {
-		t.Errorf("FlattenJSON(nil) = %v, want empty map", result)
-	}
-}
-
-// TestFlattenJSON_WhitespaceOnly pins the GEN-001 consistency fix: a JSON
-// document containing only whitespace flattens to an empty map like an empty
-// file does, instead of surfacing a JSON syntax error (the .env and YAML
-// paths already treated whitespace-only input as empty).
-func TestFlattenJSON_WhitespaceOnly(t *testing.T) {
-	for _, in := range []string{"", "\n", " \t\r\n", "   "} {
-		result, err := FlattenJSON([]byte(in), defaultJSONCfg())
+	t.Run("nil input yields empty map", func(t *testing.T) {
+		result, err := FlattenJSON(nil, defaultJSONCfg())
 		if err != nil {
-			t.Fatalf("FlattenJSON(%q) error = %v, want nil", in, err)
+			t.Fatalf("FlattenJSON(nil) error = %v, want nil", err)
 		}
 		if len(result) != 0 {
-			t.Errorf("FlattenJSON(%q) = %v, want empty map", in, result)
+			t.Errorf("FlattenJSON(nil) = %v, want empty map", result)
 		}
-	}
+	})
+
+	t.Run("whitespace-only yields empty map", func(t *testing.T) {
+		for _, in := range []string{"", "\n", " \t\r\n", "   "} {
+			result, err := FlattenJSON([]byte(in), defaultJSONCfg())
+			if err != nil {
+				t.Fatalf("FlattenJSON(%q) error = %v, want nil", in, err)
+			}
+			if len(result) != 0 {
+				t.Errorf("FlattenJSON(%q) = %v, want empty map", in, result)
+			}
+		}
+	})
 }
 
 // TestScanJSONLimits covers the pre-scanner in one table: the tolerance

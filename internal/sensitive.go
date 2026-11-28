@@ -5,6 +5,7 @@ package internal
 import (
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // Patterns defines patterns that indicate sensitive data.
@@ -76,6 +77,11 @@ var Patterns = []string{
 	"AZURE_KEY",
 	"GCP_KEY",
 	"SERVICE_ACCOUNT",
+
+	// HTTP auth header names: the content-scan layer had hand-maintained
+	// "authorization=" spellings while IsKey did not classify the name, so
+	// MaskValue("AUTHORIZATION", token) took the truncating branch.
+	"AUTHORIZATION",
 }
 
 // wordAnchoredPatterns names patterns that IsKey matches only at identifier
@@ -86,8 +92,10 @@ var Patterns = []string{
 // Patterns (AUTH, PAN, PWD) so SanitizeForLog keeps deriving their "key="
 // forms, where over-masking is the documented safe direction. USERNAME is
 // word-anchored too: it lives in Patterns for the "username=" sanitize form,
-// but as a full word it over-matches nothing, and anchoring it keeps IsKey
-// from flagging a bare "USERNAME" that is actually a benign identifier.
+// and a bare "USERNAME" still classifies as sensitive — it sits at identifier
+// boundaries on both ends, so the anchored match fires (pinned by
+// sensitive_test.go). The anchor only stops SUBSTRING over-matches such as
+// "USERNAMES" or a longer embedded identifier run.
 var wordAnchoredPatterns = []string{"AUTH", "PAN", "PWD", "USERNAME"}
 
 // wordAnchoredSet is the membership view of wordAnchoredPatterns, used to skip
@@ -116,14 +124,20 @@ var wordAnchoredSet = func() map[string]bool {
 var sanitizeEqualsPatterns = buildSanitizeEqualsPatterns()
 
 func buildSanitizeEqualsPatterns() []string {
-	out := make([]string, 0, len(Patterns)+2)
+	out := make([]string, 0, len(Patterns))
 	for _, p := range Patterns {
-		out = append(out, strings.ToLower(p)+"=")
+		lower := strings.ToLower(p)
+		out = append(out, lower+"=")
+		// Hyphen spellings: the structured key space admits '-' where the
+		// .env convention uses '_', so "api-key=..." / "public-key: ..."
+		// must mask like their underscore forms (IsKey normalizes the same
+		// way). The colon and bare-key lists derive from this one, so the
+		// variants propagate automatically.
+		if strings.Contains(lower, "_") {
+			out = append(out, strings.ReplaceAll(lower, "_", "-")+"=")
+		}
 	}
-	// Deliberate extras beyond the key list: broader spellings the patterns
-	// do not contain and connection-string fields commonly appearing under
-	// otherwise non-sensitive key names.
-	return append(out, "authorization=", "pwd=")
+	return out
 }
 
 // sanitizePatterns extends sanitizeEqualsPatterns for SanitizeForLog with a
@@ -143,6 +157,29 @@ func buildSanitizePatterns() []string {
 	return append(patterns, "bearer ")
 }
 
+// sanitizeBareKeys holds the separator-free key forms ("password") so the
+// scan can also mask "password : value" / "password = value" pairs. The
+// contiguous "password="/'password:' patterns only match key and separator
+// back to back, so whitespace-separated layouts — exactly the shape a
+// rejected .env line has when it reaches the audit stream (the parser's
+// no-separator path logs it verbatim) — previously passed through unmasked.
+// A bare-key match masks only when the key is followed by [ \t]* and then
+// '=' or ':', so prose that merely mentions a sensitive word stays visible.
+var sanitizeBareKeys = buildSanitizeBareKeys()
+
+func buildSanitizeBareKeys() []string {
+	seen := make(map[string]struct{}, len(sanitizeEqualsPatterns))
+	out := make([]string, 0, len(sanitizeEqualsPatterns))
+	for _, p := range sanitizeEqualsPatterns {
+		key := strings.TrimSuffix(p, "=")
+		if _, dup := seen[key]; !dup {
+			seen[key] = struct{}{}
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
 // IsKey determines if a key likely contains sensitive data.
 // Uses byte-level comparison to avoid allocations from strings.ToUpper.
 //
@@ -153,6 +190,17 @@ func buildSanitizePatterns() []string {
 func IsKey(key string) bool {
 	if len(key) == 0 {
 		return false
+	}
+
+	// Structured-format keys admit '-' while Patterns are '_'-compound, so
+	// classify the hyphen spelling through the underscore one: api-key /
+	// public-key / credit-card detect exactly like api_key / public_key /
+	// credit_card instead of slipping past every compound pattern. '-' is
+	// not a word byte (see isWordByte), so identifier-boundary matching is
+	// unaffected by the rewrite; the one allocation applies only to keys
+	// that actually contain a hyphen.
+	if strings.IndexByte(key, '-') >= 0 {
+		key = strings.ReplaceAll(key, "-", "_")
 	}
 
 	// Check each pattern using zero-allocation case-insensitive matching.
@@ -319,7 +367,13 @@ func MaskValue(key, value string) string {
 	if len(value) <= maxValueDisplayLen {
 		return SanitizeForLog(value)
 	}
-	return SanitizeForLog(value[:maxValueDisplayLen-3] + "...")
+	// Back the cut off to a rune boundary: a raw byte-offset slice can split
+	// a multi-byte rune and emit invalid UTF-8 from a sanitizer.
+	cut := maxValueDisplayLen - 3
+	for cut > 0 && !utf8.RuneStart(value[cut]) {
+		cut--
+	}
+	return SanitizeForLog(value[:cut] + "...")
 }
 
 // MaskKey masks a key name for logging purposes.
@@ -336,7 +390,12 @@ func MaskKey(key string) string {
 func MaskInString(s string) string {
 	const maxLen = 50
 	if len(s) > maxLen {
-		s = s[:maxLen-3] + "..."
+		// Rune-boundary backoff, same reason as MaskValue.
+		cut := maxLen - 3
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "..."
 	}
 	return SanitizeForLog(s)
 }
@@ -373,6 +432,15 @@ func SanitizeForLog(s string) string {
 	}
 	var replacements []replacement
 
+	// record appends the mask region for the value starting at valueStart
+	// (already positioned past the key separator), if any value is present.
+	record := func(valueStart int) {
+		valueEnd := sanitizeValueEnd(s, valueStart)
+		if valueEnd > valueStart {
+			replacements = append(replacements, replacement{valueStart, valueEnd})
+		}
+	}
+
 	// Find all pattern matches
 	for _, pattern := range sanitizePatterns {
 		patternLen := len(pattern)
@@ -394,57 +462,53 @@ func SanitizeForLog(s string) string {
 					valueStart++
 				}
 			}
-			valueEnd := valueStart
-			if valueStart < len(s) && (s[valueStart] == '"' || s[valueStart] == '\'') {
-				// Quoted value: mask through the matching closing quote. A
-				// newline means the quote never closed — stop there and let
-				// the fallback region stand (values do not span lines).
-				quote := s[valueStart]
-				valueEnd++
-				for valueEnd < len(s) && s[valueEnd] != quote && s[valueEnd] != '\n' {
-					valueEnd++
-				}
-				if valueEnd < len(s) && s[valueEnd] == quote {
-					valueEnd++ // include the closing quote in the mask
-				}
-			} else {
-				// Unquoted value: mask to the end of the line or to the
-				// start of the next key=value / key: pair — an '=' or ':'
-				// whose preceding identifier begins after whitespace. An
-				// interior separator with no such boundary ("password=a=b")
-				// stays part of the masked value.
-				for valueEnd < len(s) {
-					c := s[valueEnd]
-					if c == '\n' {
-						break
-					}
-					if c == '=' || c == ':' {
-						k := valueEnd - 1
-						for k >= valueStart && isMaskWordByte(s[k]) {
-							k--
-						}
-						if k >= valueStart && (s[k] == ' ' || s[k] == '\t') {
-							// The next pair starts at the identifier, so the
-							// value ends before the whitespace gap in front
-							// of it — the key itself must stay visible.
-							valueEnd = k
-							break
-						}
-					}
-					valueEnd++
-				}
-				// The whitespace run before the next pair belongs to the
-				// gap, not the secret.
-				for valueEnd > valueStart && (s[valueEnd-1] == ' ' || s[valueEnd-1] == '\t') {
-					valueEnd--
-				}
-			}
-
-			if valueEnd > valueStart {
-				replacements = append(replacements, replacement{valueStart, valueEnd})
-			}
+			record(valueStart)
 
 			// Continue searching after this match
+			searchStart = valueStart + 1
+			if searchStart >= len(s) {
+				break
+			}
+		}
+	}
+
+	// Whitespace-separated key/separator layouts ("password : hunter2",
+	// "secret = y"): the contiguous patterns above cannot match them, and
+	// this is exactly the shape rejected .env lines carry into the audit
+	// stream (the parser's no-separator path logs the raw line). A bare-key
+	// match masks only when [ \t]* then '=' or ':' completes the pair, so
+	// prose that merely mentions a sensitive word stays visible. Overlap
+	// with the contiguous pass's regions is harmless: the application loop
+	// skips replacements that start inside an already-masked region.
+	for _, key := range sanitizeBareKeys {
+		searchStart := 0
+
+		for {
+			idx := indexFoldASCII(s, key, searchStart)
+			if idx == -1 {
+				break
+			}
+
+			valueStart := idx + len(key)
+			for valueStart < len(s) && (s[valueStart] == ' ' || s[valueStart] == '\t') {
+				valueStart++
+			}
+			if valueStart >= len(s) || (s[valueStart] != '=' && s[valueStart] != ':') {
+				if valueStart >= len(s) {
+					break
+				}
+				searchStart = valueStart + 1
+				continue
+			}
+			valueStart++ // past the separator
+			// Mirror the contiguous colon forms: skip horizontal whitespace
+			// between the separator and the value so the backward next-pair
+			// scan inside sanitizeValueEnd sees the value's own start.
+			for valueStart < len(s) && (s[valueStart] == ' ' || s[valueStart] == '\t') {
+				valueStart++
+			}
+			record(valueStart)
+
 			searchStart = valueStart + 1
 			if searchStart >= len(s) {
 				break
@@ -484,6 +548,65 @@ func SanitizeForLog(s string) string {
 	}
 
 	return removeControlChars(result.String())
+}
+
+// sanitizeValueEnd returns the end of the masked region for the value that
+// starts at valueStart (already positioned past the key separator).
+//   - a quoted value ("..." or '...') is masked through its closing quote;
+//   - an unquoted value is masked to the end of the line or to the start of
+//     the NEXT key=value / key: pair, whichever comes first; an interior
+//     separator with no such boundary ("password=a=b") keeps masking.
+//
+// Shared by the contiguous-pattern and bare-key scans of SanitizeForLog so
+// the two passes cannot drift.
+func sanitizeValueEnd(s string, valueStart int) int {
+	valueEnd := valueStart
+	if valueStart < len(s) && (s[valueStart] == '"' || s[valueStart] == '\'') {
+		// Quoted value: mask through the matching closing quote. A
+		// newline means the quote never closed — stop there and let
+		// the fallback region stand (values do not span lines).
+		quote := s[valueStart]
+		valueEnd++
+		for valueEnd < len(s) && s[valueEnd] != quote && s[valueEnd] != '\n' {
+			valueEnd++
+		}
+		if valueEnd < len(s) && s[valueEnd] == quote {
+			valueEnd++ // include the closing quote in the mask
+		}
+		return valueEnd
+	}
+
+	// Unquoted value: mask to the end of the line or to the
+	// start of the next key=value / key: pair — an '=' or ':'
+	// whose preceding identifier begins after whitespace. An
+	// interior separator with no such boundary ("password=a=b")
+	// stays part of the masked value.
+	for valueEnd < len(s) {
+		c := s[valueEnd]
+		if c == '\n' {
+			break
+		}
+		if c == '=' || c == ':' {
+			k := valueEnd - 1
+			for k >= valueStart && isMaskWordByte(s[k]) {
+				k--
+			}
+			if k >= valueStart && (s[k] == ' ' || s[k] == '\t') {
+				// The next pair starts at the identifier, so the
+				// value ends before the whitespace gap in front
+				// of it — the key itself must stay visible.
+				valueEnd = k
+				break
+			}
+		}
+		valueEnd++
+	}
+	// The whitespace run before the next pair belongs to the
+	// gap, not the secret.
+	for valueEnd > valueStart && (s[valueEnd-1] == ' ' || s[valueEnd-1] == '\t') {
+		valueEnd--
+	}
+	return valueEnd
 }
 
 // isMaskWordByte reports whether c can appear in an identifier that

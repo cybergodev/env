@@ -39,9 +39,10 @@ const (
 	// in the same object/mapping (or the same .env file) with an error
 	// matching ErrDuplicateKey via errors.Is. For JSON data — including
 	// inline JSON inside YAML — duplicates are found by a conservative
-	// structural pre-scan that compares raw key bytes; keys that decode to
-	// the same text but are spelled with different escape sequences are not
-	// detected and fall back to last-wins.
+	// structural pre-scan that compares keys after JSON escape decoding
+	// ("a" and "a" are the same key), with encoding/json's own
+	// acceptance rules as the boundary: spellings its decoder would reject
+	// are outside the scan's scope.
 	DuplicateKeyError
 )
 

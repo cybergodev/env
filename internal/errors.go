@@ -5,6 +5,7 @@ package internal
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // Sentinel errors used by internal packages.
@@ -183,6 +184,12 @@ const (
 	// unset or empty. This is not a depth overflow, so it does not match
 	// ErrExpansionDepth.
 	ExpansionRequiredKind
+
+	// ExpansionCycleKind indicates a variable-reference cycle was detected
+	// (a reference chain revisited a key). No depth limit was necessarily
+	// exceeded: expansion-time sites set this so rendering and audit
+	// classification report a cycle, not a meaningless "depth (2/0)" ratio.
+	ExpansionCycleKind
 )
 
 // ExpansionError provides detailed information about variable expansion failures.
@@ -206,11 +213,11 @@ func (e *ExpansionError) Error() string {
 	if e.Key == "" {
 		return fmt.Sprintf("expansion error: depth limit exceeded (%d/%d), chain: %s", e.Depth, e.Limit, e.Chain)
 	}
-	if e.Depth == 0 && e.Limit == 0 && e.Chain != "" {
-		// Cycle-detection error from ExpandAllInMap: no depth was actually
-		// exceeded — rendering it as "exceeded depth limit (0/0)" (the old
-		// behavior for every Key-carrying error) misdiagnosed the cause and
-		// dropped the chain.
+	if e.Kind == ExpansionCycleKind || (e.Depth == 0 && e.Limit == 0 && e.Chain != "") {
+		// Cycle error (Kind set at every cycle site; the shape check remains
+		// as fallback for the pre-Kind ExpandAllInMap shape): no depth was
+		// actually exceeded — rendering it as "exceeded depth limit (2/0)"
+		// misdiagnosed the cause and dropped the chain.
 		return fmt.Sprintf("expansion error: key %q: %s", maskedKey, e.Chain)
 	}
 	if e.Chain != "" {
@@ -299,4 +306,33 @@ func (e *MarshalError) Error() string {
 		return fmt.Sprintf("marshal error on field %q: %s", e.Field, e.Message)
 	}
 	return fmt.Sprintf("marshal error: %s", e.Message)
+}
+
+// TypeError aggregates the per-field conversion failures of one struct
+// mapping pass (StructInto / UnmarshalInto / ParseInto / MarshalStruct).
+// Mirroring yaml.v3's TypeError: every field is still processed and
+// populated, and all failures are reported together instead of aborting at
+// the first one. errors.Is / errors.As traverse the individual errors via
+// Unwrap, so existing per-field checks keep working unchanged.
+type TypeError struct {
+	Errors []error
+}
+
+// Error renders the aggregated field errors.
+func (e *TypeError) Error() string {
+	if len(e.Errors) == 1 {
+		return e.Errors[0].Error()
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d field errors:", len(e.Errors))
+	for _, err := range e.Errors {
+		b.WriteString("\n\t- ")
+		b.WriteString(err.Error())
+	}
+	return b.String()
+}
+
+// Unwrap exposes the individual field errors to errors.Is and errors.As.
+func (e *TypeError) Unwrap() []error {
+	return e.Errors
 }

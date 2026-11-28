@@ -134,6 +134,10 @@ func TestBuilderPool_Reuse(t *testing.T) {
 	})
 
 	t.Run("poisoned pool entry falls back to a fresh builder", func(t *testing.T) {
+		// Drain the P-local slot first so the poison below is what Get
+		// observes: a leftover legal builder in the private slot would be
+		// served instead and the fallback would never run.
+		held := GetBuilder()
 		// The pool is any-typed; a wrong-typed entry must hit GetBuilder's
 		// defensive type assertion instead of panicking. sync.Pool may serve
 		// any previously pooled victim, so poison it with several foreign
@@ -154,6 +158,7 @@ func TestBuilderPool_Reuse(t *testing.T) {
 			t.Errorf("fallback builder Len() = %d after WriteString, want 6", sb.Len())
 		}
 		PutBuilder(sb)
+		PutBuilder(held)
 	})
 }
 

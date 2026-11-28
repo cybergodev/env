@@ -76,8 +76,10 @@ COMSPEC, PATHEXT, SYSTEMROOT, WINDIR
 **Protection scope — what memory locking does NOT cover (GEN-001 disclosure).**
 The lock and zeroing protect only the `SecureValue`'s internal `[]byte`:
 
-- Every read API that returns a Go string — `Reveal` on a SecureValue,
-  `ToMap`, `GetSecure` (which copies through an intermediate string), and
+- Every read API that surfaces values as Go strings — `Reveal` on a
+  SecureValue, the plain lookup family (`Lookup`, `GetString` and the other
+  typed getters), `All` (the public snapshot of a loader's values; internally
+  `ToMap`), `GetSecure` (which copies through an intermediate string), and
   `Apply` — produces an immutable string copy that is
   neither locked nor zeroed; it survives until the GC reclaims it, and the
   GC does not erase memory. Minimize reads, and prefer `Bytes()` (a copy
@@ -91,12 +93,20 @@ The lock and zeroing protect only the `SecureValue`'s internal `[]byte`:
 - A window of unlocked memory exists between value creation and the lock
   call, and between unlock and zeroing on reset.
 - mlock/VirtualLock do NOT prevent hibernation files or crash dumps from
-  writing the memory to disk, and on Unix they require the process's
+  writing the memory to disk. On Unix, mlock requires the process's
   locked-memory limit (`ulimit -l` / `CAP_IPC_LOCK`) to be raised for large
-  working sets.
+  working sets; on Windows, VirtualLock needs no special privilege but is
+  bounded by the process's minimum working-set size.
 - Values that pass through variable expansion transit pooled buffers and
   `strings.Builder` scratch that cannot be zeroed; only their pool slots
   are cleared for reuse.
+- `Release()` returns the zeroed SecureValue object to an internal pool for
+  reuse. A pointer retained past its `Release` can be handed to a later
+  `NewSecureValue`/`GetSecure` and re-initialized with a DIFFERENT secret —
+  reads through the stale pointer then return that other value. Use
+  `Close()` instead of `Release()` whenever a pointer's lifetime cannot be
+  guaranteed (it zeroes without pooling); never share a SecureValue pointer
+  beyond the scope that owns its release.
 
 **Masking side channel.** `SecureValue.Masked()` embeds a length —
 `[SECURE:<N> bytes]` — which leaks the length (and rotation) of the secret to
@@ -282,8 +292,10 @@ Observability for lost events:
 
 - `CloseableChannelHandler.DroppedEvents()` counts every event the handler
   discarded (full buffer with no consumer, or sends after `Close()`).
-- `Auditor.Failures()` on the built-in auditor counts every event that never
-  reached its handler.
+- The built-in auditor counts every event that never reached its handler in
+  an internal `Failures` counter. That counter is not exposed through the
+  public API — the fail-closed mode below is the observable surface for
+  lost events.
 
 **Opt-in: fail-closed.** Set `Config.AuditFailClosed` (with `AuditEnabled`)
 to make a lost event fail the operation that emitted it: `LoadFiles`,
@@ -295,8 +307,8 @@ via interface assertion, so the `AuditLogger` interface itself is unchanged).
 With concurrent operations the latched failure is delivered to whichever
 operation checks first — the signaling is best-effort, not exactly-once.
 
-Once an auditor is closed it stays disabled: `SetEnabled(true)` on a closed
-auditor is a no-op (its handler's resources may already be released).
+Once the built-in auditor is closed it stays disabled: re-enabling it is a
+no-op (its handler's resources may already be released).
 
 ---
 

@@ -1,6 +1,7 @@
 package internal
 
 import (
+	"errors"
 	"strconv"
 	"strings"
 	"testing"
@@ -214,25 +215,19 @@ func TestYAMLLexer_TokenSequences(t *testing.T) {
 			},
 		},
 		{
-			// Tabs count as 2 spaces of column width each: two tabs put the
-			// line one NESTING level deeper (column 4 > 0). The level is
-			// the stack position, not the column width — the old width/2
-			// arithmetic reported "2" for a single level of nesting.
-			name:  "tabs count as two spaces",
-			input: "root:\n\t\tnested: value",
+			// Tab(s) as SEPARATION after the key colon are legal YAML
+			// whitespace; only line-leading tabs (indentation) reject.
+			name:  "tab as separation after colon",
+			input: "key:\tvalue",
 			want: []struct {
 				typ    TokenType
 				val    string
 				indent int
 				line   int
 			}{
-				{TokenKey, "root", 0, 1},
-				{TokenNewline, "", 0, 1},
-				{TokenIndent, "", 1, 2},
-				{TokenKey, "nested", 1, 2},
-				{TokenValue, "value", 1, 2},
-				{TokenDedent, "", 0, 2},
-				{TokenEOF, "", 0, 2},
+				{TokenKey, "key", 0, 1},
+				{TokenValue, "value", 0, 1},
+				{TokenEOF, "", 0, 1},
 			},
 		},
 		{
@@ -413,6 +408,56 @@ func TestYAMLLexer_IndentDepthCap(t *testing.T) {
 			t.Errorf("error = %v, want it to mention the indent depth cap", err)
 		}
 	})
+}
+
+// TestYAMLLexer_TabIndentationRejected pins that tabs used as indentation
+// error (YAML allows tabs only as separation between tokens): on
+// continuation lines, on the first line of input, and in front of a comment.
+// Whitespace-only lines tolerate tabs, separation tabs after a token stay
+// legal, and tabs inside block-scalar content are preserved verbatim.
+func TestYAMLLexer_TabIndentationRejected(t *testing.T) {
+	for name, doc := range map[string]string{
+		"continuation line":   "root:\n\t\tnested: value",
+		"first line":          "\tkey: value",
+		"mixed space+tab":     "root:\n  \tnested: value",
+		"in front of comment": "a: 1\n\t# note\nb: 2",
+	} {
+		lexer := newYAMLLexer([]byte(doc))
+		if _, err := lexer.tokenizeInto(nil); err == nil {
+			t.Errorf("%s: tokenizeInto(%q) = nil error, want tab-indentation rejection", name, doc)
+		} else if !strings.Contains(err.Error(), "tab character in indentation") {
+			t.Errorf("%s: error = %v, want the tab-indentation message", name, err)
+		}
+	}
+
+	// Tolerated shapes must keep tokenizing: tab-only blank lines between
+	// entries, separation tabs after the key colon and after a dash, and a
+	// trailing whitespace-only line at EOF.
+	for name, doc := range map[string]string{
+		"tab-only blank line":        "a: 1\n\t\nb: 2\n",
+		"separation tab after colon": "key:\tvalue\n",
+		"separation tab after dash":  "list:\n  -\titem\n",
+		"trailing tabs at EOF":       "a: 1\n\t",
+	} {
+		lexer := newYAMLLexer([]byte(doc))
+		if _, err := lexer.tokenizeInto(nil); err != nil {
+			t.Errorf("%s: tokenizeInto(%q) error = %v, want success", name, doc, err)
+		}
+	}
+}
+
+// TestYAMLLexer_TabInBlockScalarContentPreserved pins that tabs inside a
+// block scalar's body (beyond its detected indentation) are content, not
+// indentation: the structural tab rejection must not reach them.
+func TestYAMLLexer_TabInBlockScalarContentPreserved(t *testing.T) {
+	value, err := ParseYAML([]byte("a: |\n  x\ty\n  \tz\n"), 10)
+	if err != nil {
+		t.Fatalf("ParseYAML() error = %v", err)
+	}
+	sv := value.Map["a"]
+	if sv == nil || sv.Scalar != "x\ty\n\tz\n" {
+		t.Errorf("a = %v, want preserved tab content", sv)
+	}
 }
 
 // TestYAMLLexer_ColonSpaceInsideValue pins the flow-depth rule: a ':' (or
@@ -752,4 +797,86 @@ func TestYAMLLexer_NextToken(t *testing.T) {
 	if tok.Type != TokenEOF {
 		t.Errorf("third token type = %v, want TokenEOF", tok.Type)
 	}
+}
+
+// TestScanQuoted_EscapedLineBreakRejected pins the M4 fix: a backslash
+// directly followed by a newline previously fell into the unknown-escape
+// fallback, writing the raw backslash + newline into the value AND
+// permanently skewing every later token's line number. It must error like
+// the bare-newline guard does — loud, not silent. The input is built from
+// explicit bytes so the backslash/LF adjacency cannot be confused with the
+// legal two-character "\n" escape by source-level escaping.
+func TestScanQuoted_EscapedLineBreakRejected(t *testing.T) {
+	input := []byte{'m', 's', 'g', ':', ' ', '"',
+		'h', 'e', 'l', 'l', 'o', ' ', 92, 10,
+		' ', ' ', 'w', 'o', 'r', 'l', 'd', '"', '\n',
+		'n', 'e', 'x', 't', ':', ' ', '1', '\n',
+	}
+	_, err := ParseYAML(input, 10)
+	if err == nil {
+		t.Fatal("ParseYAML error = nil, want an unterminated-string error for an escaped line break inside a quoted scalar")
+	}
+	var ye *YAMLError
+	if !errors.As(err, &ye) {
+		t.Fatalf("error = %v, want *YAMLError", err)
+	}
+	if !strings.Contains(ye.Message, "unterminated string") {
+		t.Errorf("message = %q, want an unterminated-string diagnosis", ye.Message)
+	}
+}
+
+// TestYAMLLexer_DocumentEndBoundaries pins the isDocumentEnd guard rails:
+// fewer than three trailing dots and a marker glued to following text both
+// stay plain scalar data — only a whitespace-terminated "..." at a token
+// start ends the document.
+func TestYAMLLexer_DocumentEndBoundaries(t *testing.T) {
+	tests := []struct {
+		name      string
+		input     string
+		wantValue string
+	}{
+		{"two trailing dots stay data", "a: b..\n", "b.."},
+		{"marker glued to text stays data", "a: b...c\n", "b...c"},
+		{"dots after non-space stay data", "a: b(c...d)\n", "b(c...d)"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			value, err := ParseYAML([]byte(tt.input), 10)
+			if err != nil {
+				t.Fatalf("ParseYAML(%q) error = %v, want the dots kept as data", tt.input, err)
+			}
+			defer ReleaseValue(value)
+			if got := value.Map["a"].Scalar; got != tt.wantValue {
+				t.Errorf("a = %q, want %q", got, tt.wantValue)
+			}
+		})
+	}
+}
+
+// TestYAMLLexer_DocumentEndGuardRails pins isDocumentEnd's defensive
+// branches through the parse path: dots that cannot form a marker (fewer
+// than three left in the input, or a marker shape glued directly onto a
+// preceding quoted token) never end the document — the first stays scalar
+// data, the second makes the stray content a loud parse error instead of a
+// silent truncation.
+func TestYAMLLexer_DocumentEndGuardRails(t *testing.T) {
+	t.Run("fewer than three dots are a loud stray-content error", func(t *testing.T) {
+		// ".." at end of input (no trailing newline) is the exact boundary:
+		// pos+2 == len inside isDocumentEnd, so the dots never read as a
+		// marker; the stray root-level content then surfaces as the
+		// documented hard error instead of silent truncation.
+		_, err := ParseYAML([]byte("a: b\n.."), 10)
+		if err == nil {
+			t.Error("ParseYAML(\"a: b\\n..\") error = nil, want a loud parse error for the stray dots")
+		}
+	})
+
+	t.Run("marker glued to a quoted value is a loud error", func(t *testing.T) {
+		// 'b' closed, then "..." follows with no separating whitespace: the
+		// marker guard rejects the document-end reading, and the stray dots
+		// after the scalar surface as a parse error (never silent data loss).
+		if _, err := ParseYAML([]byte("a: 'b'..."), 10); err == nil {
+			t.Error("ParseYAML(\"a: 'b'...\") error = nil, want a loud parse error")
+		}
+	})
 }

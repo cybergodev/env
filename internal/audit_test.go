@@ -863,6 +863,10 @@ func TestAuditEventPool_Boundary(t *testing.T) {
 	})
 
 	t.Run("unexpected pool type falls back to a fresh event", func(t *testing.T) {
+		// Drain the P-local slot first so the poison below is what Get
+		// observes: a leftover legal event in the private slot would be
+		// served instead and the fallback would never run.
+		held := getAuditEvent()
 		// sync.Pool may serve any previously pooled victim, so poison it
 		// with several foreign objects to make the type-check fallback
 		// observable regardless of which one Get returns.
@@ -873,7 +877,8 @@ func TestAuditEventPool_Boundary(t *testing.T) {
 		if ev == nil {
 			t.Fatal("getAuditEvent() = nil, want a fresh fallback Event")
 		}
-		putAuditEvent(ev) // restore a well-typed event to the pool
+		putAuditEvent(ev)   // restore a well-typed event to the pool
+		putAuditEvent(held) // the drained legal event re-enters reset
 	})
 }
 

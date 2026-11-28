@@ -61,6 +61,52 @@ func benchParse(b *testing.B, format FileFormat, filename, content string, cfg C
 	}
 }
 
+// BenchmarkLoader_NewCycle measures the bare construction cycle (New+Close,
+// no load): the fixed cost every Loader pays once and — more importantly —
+// the cost the one-shot parse APIs (UnmarshalMapWithConfig and companions)
+// pay on EVERY call, since they build the full component factory per
+// invocation. With custom forbidden keys the validator builds a private
+// set; with none it shares the package-level prebuilt one.
+func BenchmarkLoader_NewCycle(b *testing.B) {
+	b.Run("default-config", func(b *testing.B) {
+		cfg := DefaultConfig()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			loader, err := New(cfg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			_ = loader.Close() // best-effort cleanup
+		}
+	})
+	b.Run("custom-forbidden", func(b *testing.B) {
+		cfg := DefaultConfig()
+		cfg.ForbiddenKeys = []string{"CUSTOM_SECRET_KEY"}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			loader, err := New(cfg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			_ = loader.Close() // best-effort cleanup
+		}
+	})
+}
+
+// BenchmarkUnmarshalMapOneShot measures the config-driven one-shot parse
+// API end to end: factory + parsers construction, one .env parse, and
+// teardown — the per-call shape in-memory users pay.
+func BenchmarkUnmarshalMapOneShot(b *testing.B) {
+	cfg := DefaultConfig()
+	content := generateEnvContent(10)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := UnmarshalMapWithConfig(cfg, content, FormatEnv); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // ============================================================================
 // Parser Benchmarks
 // ============================================================================
@@ -226,7 +272,12 @@ func BenchmarkLineParser(b *testing.B) {
 				AllowExportPrefix: tt.allowExportPrefix,
 				AllowYamlSyntax:   false,
 			}
-			validator := internal.NewValidator(internal.ValidatorConfig{})
+			// MaxKeyLength must be positive: the validator is fail-closed on
+			// a zero config, so the previous zero-value setup rejected every
+			// non-empty key and the benchmark silently measured the error
+			// path (one ValidationError allocation per line) instead of the
+			// parse path. 512 matches DefaultConfig.
+			validator := internal.NewValidator(internal.ValidatorConfig{MaxKeyLength: 512})
 			auditor := internal.NewAuditor(internal.NewNopHandler(), nil, nil, false)
 			expander := internal.NewExpander(internal.ExpanderConfig{})
 			lp := internal.NewLineParser(cfg, validator, auditor, expander)
@@ -486,27 +537,9 @@ func BenchmarkBuilderPool(b *testing.B) {
 // Bytes vs String Benchmarks
 // ============================================================================
 
-// BenchmarkParseDoubleQuoted measures double-quoted value parsing with and
-// without escapes (the former NoEscape/WithEscape functions as
-// sub-benchmarks).
-func BenchmarkParseDoubleQuoted(b *testing.B) {
-	inputs := []struct {
-		name  string
-		input string
-	}{
-		{"no-escape", `"simple value"`},
-		{"with-escape", `"value with \"escapes\" and \n newlines"`},
-	}
-	for _, tt := range inputs {
-		b.Run(tt.name, func(b *testing.B) {
-			input := []byte(tt.input)
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				_, _ = internal.ParseDoubleQuotedBytes(input) // benchmark measures the call; result unused
-			}
-		})
-	}
-}
+// BenchmarkParseDoubleQuoted moved to internal (parser_test.go): the
+// benchmarked function is internal-unexported, and the exported wrapper it
+// previously measured was production-dead and has been removed.
 
 // ============================================================================
 // Concurrent Access Benchmarks
@@ -642,6 +675,18 @@ func BenchmarkJSONParser(b *testing.B) {
 	})
 }
 
+// generateNumericYAMLContent creates a YAML document with numVars canonical
+// integer leaves — the scalar-conversion fast path (ports, counts, limits in
+// real config files).
+func generateNumericYAMLContent(numVars int) string {
+	var sb strings.Builder
+	sb.Grow(numVars * 12)
+	for i := 0; i < numVars; i++ {
+		_, _ = fmt.Fprintf(&sb, "n_%d: %d\n", i, 1000+i) // builder writes cannot fail
+	}
+	return sb.String()
+}
+
 // BenchmarkYAMLParser measures YAML parsing across flat sizes and a nested
 // document (the former Small/Medium/Nested functions as sub-benchmarks).
 func BenchmarkYAMLParser(b *testing.B) {
@@ -652,6 +697,11 @@ func BenchmarkYAMLParser(b *testing.B) {
 		cfg := DefaultConfig()
 		cfg.MaxVariables = 200
 		benchParse(b, FormatYAML, "benchmark.yaml", generateYAMLContent(100), cfg)
+	})
+	b.Run("numeric-100", func(b *testing.B) {
+		cfg := DefaultConfig()
+		cfg.MaxVariables = 200
+		benchParse(b, FormatYAML, "benchmark.yaml", generateNumericYAMLContent(100), cfg)
 	})
 	b.Run("nested-99", func(b *testing.B) {
 		cfg := DefaultConfig()

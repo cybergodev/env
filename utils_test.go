@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/cybergodev/env/internal"
 )
 
 // ============================================================================
@@ -224,9 +226,10 @@ func TestParseFloat64(t *testing.T) {
 // FormatEnv row covers both the no-argument and the explicit call path.
 //
 // When sortedKeys is non-empty, each key must occur at a strictly increasing
-// index — a real ordering assertion per format. JSON nests underscore keys
-// one level ("A_KEY" -> {"A": {"KEY": ...}}), so its sortedKeys are the
-// top-level object keys, which encoding/json emits in sorted map-key order.
+// index — a real ordering assertion per format. JSON and YAML both nest
+// underscore keys one level ("A_KEY" -> {"A": {"KEY": ...}} / "A:\n  KEY:"),
+// so their sortedKeys are the top-level container keys, emitted in sorted
+// order.
 func TestMarshalWithFormat(t *testing.T) {
 	type utAppConfig struct {
 		Name string `env:"APP_NAME"`
@@ -266,10 +269,10 @@ func TestMarshalWithFormat(t *testing.T) {
 			wantSubstrs: []string{`"APP"`, `"NAME"`},
 		},
 		{
-			name:        "map to yaml",
+			name:        "map to yaml nests underscore keys",
 			input:       mapInput,
 			format:      FormatYAML,
-			wantSubstrs: []string{"APP_NAME: myapp"},
+			wantSubstrs: []string{"APP:\n  NAME: myapp"},
 		},
 		{
 			name:        "struct to dotenv",
@@ -284,10 +287,10 @@ func TestMarshalWithFormat(t *testing.T) {
 			wantSubstrs: []string{`"NAME"`, `"myapp"`},
 		},
 		{
-			name:        "struct to yaml",
+			name:        "struct to yaml nests underscore keys",
 			input:       structInput,
 			format:      FormatYAML,
-			wantSubstrs: []string{"APP_NAME: myapp"},
+			wantSubstrs: []string{"APP:\n  NAME: myapp"},
 		},
 		{
 			name:        "struct pointer to dotenv",
@@ -311,7 +314,7 @@ func TestMarshalWithFormat(t *testing.T) {
 			name:       "yaml keys are sorted",
 			input:      sortedInput,
 			format:     FormatYAML,
-			sortedKeys: []string{"A_KEY:", "M_KEY:", "Z_KEY:"},
+			sortedKeys: []string{"A:\n", "M:\n", "Z:\n"},
 		},
 		{
 			name:    "nil input errors",
@@ -910,7 +913,7 @@ func TestDetectDataFormat(t *testing.T) {
 // Mock Validators for Testing (from adapters_test.go)
 // ============================================================================
 
-// mockLineKeyValidator only implements ValidateKey (LineKeyValidator).
+// mockLineKeyValidator only implements ValidateKey (KeyValidator).
 // Used for testing the validatorInterfaceWrapper with minimal interface.
 type mockLineKeyValidator struct {
 	err error
@@ -975,40 +978,45 @@ func (m *minimalMockValidator) ValidateRequired(keys map[string]bool) error {
 // validatorInterfaceWrapper Tests
 // ============================================================================
 
-func TestValidatorInterfaceWrapper_ValidateKey(t *testing.T) {
-	tests := []struct {
-		name    string
-		wrapper *validatorInterfaceWrapper
-		key     string
-		wantErr bool
-	}{
-		{
-			name:    "passes validation",
-			wrapper: &validatorInterfaceWrapper{&mockLineKeyValidator{}},
-			key:     "TEST_KEY",
-			wantErr: false,
-		},
-		{
-			name:    "fails validation",
-			wrapper: &validatorInterfaceWrapper{&mockLineKeyValidator{err: errors.New("invalid key")}},
-			key:     "BAD_KEY",
-			wantErr: true,
-		},
-	}
+// TestValidatorInterfaceWrapper pins the minimal-validator adapter's three
+// method behaviors in one table: ValidateKey delegates (both outcomes),
+// ValidateValue delegates only when the wrapped validator implements
+// ValueValidator, and ValidateRequired reports the documented
+// ErrValidateRequiredUnsupported for a capability-less validator.
+func TestValidatorInterfaceWrapper(t *testing.T) {
+	t.Run("ValidateKey passes and fails", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			wrapper *validatorInterfaceWrapper
+			key     string
+			wantErr bool
+		}{
+			{
+				name:    "passes validation",
+				wrapper: &validatorInterfaceWrapper{&mockLineKeyValidator{}},
+				key:     "TEST_KEY",
+				wantErr: false,
+			},
+			{
+				name:    "fails validation",
+				wrapper: &validatorInterfaceWrapper{&mockLineKeyValidator{err: errors.New("invalid key")}},
+				key:     "BAD_KEY",
+				wantErr: true,
+			},
+		}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := tt.wrapper.ValidateKey(tt.key)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("ValidateKey() error = %v, wantErr %v", err, tt.wantErr)
-			}
-		})
-	}
-}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				err := tt.wrapper.ValidateKey(tt.key)
+				if (err != nil) != tt.wantErr {
+					t.Errorf("ValidateKey() error = %v, wantErr %v", err, tt.wantErr)
+				}
+			})
+		}
+	})
 
-func TestValidatorInterfaceWrapper_ValidateValue(t *testing.T) {
-	t.Run("validator with LineValueValidator delegates", func(t *testing.T) {
-		// mockLineKeyValueValidator implements both LineKeyValidator and LineValueValidator
+	t.Run("ValidateValue delegates when supported", func(t *testing.T) {
+		// mockLineKeyValueValidator implements both KeyValidator and ValueValidator
 		val := &mockLineKeyValueValidator{valueErr: errors.New("bad value")}
 		wrapper := &validatorInterfaceWrapper{val}
 
@@ -1021,17 +1029,15 @@ func TestValidatorInterfaceWrapper_ValidateValue(t *testing.T) {
 		}
 	})
 
-	t.Run("validator without LineValueValidator returns nil", func(t *testing.T) {
+	t.Run("ValidateValue returns nil when unsupported", func(t *testing.T) {
 		wrapper := &validatorInterfaceWrapper{&mockLineKeyValidator{}}
 		err := wrapper.ValidateValue("any value")
 		if err != nil {
 			t.Errorf("ValidateValue() should return nil when LineValueValidator not implemented, got %v", err)
 		}
 	})
-}
 
-func TestValidatorInterfaceWrapper_ValidateRequired(t *testing.T) {
-	t.Run("returns ErrValidateRequiredUnsupported", func(t *testing.T) {
+	t.Run("ValidateRequired returns ErrValidateRequiredUnsupported", func(t *testing.T) {
 		wrapper := &validatorInterfaceWrapper{&mockLineKeyValidator{}}
 		keys := map[string]bool{"KEY1": true, "KEY2": true}
 
@@ -1396,146 +1402,149 @@ func TestAuditorInterfaceWrapper(t *testing.T) {
 // Slice Parsing Boundary Tests
 // ============================================================================
 
-// TestParseSliceElement_InvalidInput pins the error contract across every
-// supported element type: all parse failures must surface as *ValidationError
-// (not raw strconv errors), enabling uniform handling by callers.
-func TestParseSliceElement_InvalidInput(t *testing.T) {
-	tests := []struct {
-		name    string
-		parse   func() error
-		wantErr bool
-	}{
-		{"string never fails", func() error { _, err := parseSliceElement[string]("anything"); return err }, false},
-		{"int invalid", func() error { _, err := parseSliceElement[int]("12x"); return err }, true},
-		{"int overflow", func() error { _, err := parseSliceElement[int]("9223372036854775808"); return err }, true},
-		{"int64 invalid", func() error { _, err := parseSliceElement[int64]("bad"); return err }, true},
-		{"uint negative", func() error { _, err := parseSliceElement[uint]("-1"); return err }, true},
-		{"uint64 invalid", func() error { _, err := parseSliceElement[uint64]("1.5"); return err }, true},
-		{"float invalid", func() error { _, err := parseSliceElement[float64]("x"); return err }, true},
-		{"bool invalid", func() error { _, err := parseSliceElement[bool]("maybe"); return err }, true},
-		{"duration invalid", func() error { _, err := parseSliceElement[time.Duration]("notaduration"); return err }, true},
-	}
+// TestParseSliceElement pins both the error and the boundary behavior of the
+// generic element parser: every failure must surface as a *ValidationError
+// (not raw strconv errors), enabling uniform handling by callers, and the
+// numeric extremes of each element type round-trip exactly.
+func TestParseSliceElement(t *testing.T) {
+	t.Run("invalid input", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			parse   func() error
+			wantErr bool
+		}{
+			{"string never fails", func() error { _, err := parseSliceElement[string]("anything"); return err }, false},
+			{"int invalid", func() error { _, err := parseSliceElement[int]("12x"); return err }, true},
+			{"int overflow", func() error { _, err := parseSliceElement[int]("9223372036854775808"); return err }, true},
+			{"int64 invalid", func() error { _, err := parseSliceElement[int64]("bad"); return err }, true},
+			{"uint negative", func() error { _, err := parseSliceElement[uint]("-1"); return err }, true},
+			{"uint64 invalid", func() error { _, err := parseSliceElement[uint64]("1.5"); return err }, true},
+			{"float invalid", func() error { _, err := parseSliceElement[float64]("x"); return err }, true},
+			{"bool invalid", func() error { _, err := parseSliceElement[bool]("maybe"); return err }, true},
+			{"duration invalid", func() error { _, err := parseSliceElement[time.Duration]("notaduration"); return err }, true},
+		}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := tt.parse()
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
-			}
-			if tt.wantErr {
-				var ve *ValidationError
-				if !errors.As(err, &ve) {
-					t.Errorf("error = %v (%T), want *ValidationError", err, err)
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				err := tt.parse()
+				if (err != nil) != tt.wantErr {
+					t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
+				}
+				if tt.wantErr {
+					var ve *ValidationError
+					if !errors.As(err, &ve) {
+						t.Errorf("error = %v (%T), want *ValidationError", err, err)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("extreme valid values round-trip", func(t *testing.T) {
+		t.Run("int64 extremes", func(t *testing.T) {
+			for _, s := range []string{"-9223372036854775808", "9223372036854775807"} {
+				v, err := parseSliceElement[int64](s)
+				if err != nil {
+					t.Fatalf("parseSliceElement[int64](%q) error = %v", s, err)
+				}
+				if strconv.FormatInt(v, 10) != s {
+					t.Errorf("parseSliceElement[int64](%q) = %d, round-trip mismatch", s, v)
 				}
 			}
 		})
-	}
-}
 
-// TestParseSliceElement_ExtremeValidValues checks the numeric boundaries of
-// each element type round-trip exactly.
-func TestParseSliceElement_ExtremeValidValues(t *testing.T) {
-	t.Run("int64 extremes", func(t *testing.T) {
-		for _, s := range []string{"-9223372036854775808", "9223372036854775807"} {
-			v, err := parseSliceElement[int64](s)
-			if err != nil {
-				t.Fatalf("parseSliceElement[int64](%q) error = %v", s, err)
-			}
-			if strconv.FormatInt(v, 10) != s {
-				t.Errorf("parseSliceElement[int64](%q) = %d, round-trip mismatch", s, v)
-			}
-		}
-	})
-
-	t.Run("uint64 max", func(t *testing.T) {
-		v, err := parseSliceElement[uint64]("18446744073709551615")
-		if err != nil || v != 18446744073709551615 {
-			t.Errorf("parseSliceElement[uint64] max = %d, %v", v, err)
-		}
-	})
-
-	t.Run("whitespace is trimmed before parsing", func(t *testing.T) {
-		v, err := parseSliceElement[int]("  42\t")
-		if err != nil || v != 42 {
-			t.Errorf("parseSliceElement[int] with whitespace = %d, %v", v, err)
-		}
-	})
-}
-
-// TestParseCommaSeparated_Fallback pins the default-value semantics: empty
-// input and unparseable elements fall back to the caller's default when one
-// is provided, and to nil otherwise; empty segments are dropped.
-// Quoted elements — the form Marshal emits for slice elements containing
-// ',' or '"' — must split back as single elements; see internal.SplitQuotedComma
-// (parse-side counterpart of valueToString's quoting).
-func TestParseCommaSeparated_QuotedElements(t *testing.T) {
-	got := parseCommaSeparated[string](`"a,b", "he said \"hi\"", plain`)
-	want := []string{"a,b", `he said "hi"`, "plain"}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("parseCommaSeparated() = %#v, want %#v", got, want)
-	}
-}
-
-// TestParseCommaSeparated_QuotedWhitespacePreserved pins the GEN-001 fix that
-// aligned GetSlice's comma parsing with the struct-mapping path: only
-// UNQUOTED elements are trimmed, so a quoted element keeps significant
-// leading/trailing whitespace (previously "b " and plain "b" were
-// indistinguishable here while UnmarshalStruct told them apart).
-func TestParseCommaSeparated_QuotedWhitespacePreserved(t *testing.T) {
-	got := parseCommaSeparated[string](`a , "b "`)
-	want := []string{"a", "b "}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("parseCommaSeparated() = %#v, want %#v", got, want)
-	}
-
-	// Unquoted elements still trim on both sides.
-	got = parseCommaSeparated[string](`  a  ,  b  `)
-	want = []string{"a", "b"}
-	if !reflect.DeepEqual(got, want) {
-		t.Errorf("parseCommaSeparated() = %#v, want %#v", got, want)
-	}
-}
-
-func TestParseCommaSeparated_Fallback(t *testing.T) {
-	def := []int{7}
-
-	tests := []struct {
-		name  string
-		value string
-		def   []int // nil = call WITHOUT the variadic default argument
-		want  []int
-	}{
-		{"empty without default", "", nil, nil},
-		{"empty with default", "", def, def},
-		// Contract difference vs "": a whitespace-only string is non-empty,
-		// so it skips the default-value branch and returns a NON-nil empty
-		// slice (the blank segment is dropped after the slice is allocated).
-		{"whitespace-only without default", " ", nil, []int{}},
-		{"invalid element without default", "1,bad,3", nil, nil},
-		{"invalid element with default", "1,bad,3", def, def},
-		{"blank segments dropped", " 1 , , 2 ,", nil, []int{1, 2}},
-		{"all valid", "1,2,3", nil, []int{1, 2, 3}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// The no-default rows must OMIT the variadic argument entirely:
-			// passing a nil slice would still count as one (empty) default,
-			// taking the len(defaultValue) > 0 branches for the wrong reason.
-			var got []int
-			if tt.def == nil {
-				got = parseCommaSeparated[int](tt.value)
-			} else {
-				got = parseCommaSeparated(tt.value, tt.def)
-			}
-			if tt.want == nil && got != nil {
-				t.Fatalf("parseCommaSeparated(%q) = %v, want nil", tt.value, got)
-			}
-			if tt.want != nil && !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("parseCommaSeparated(%q) = %v, want %v", tt.value, got, tt.want)
+		t.Run("uint64 max", func(t *testing.T) {
+			v, err := parseSliceElement[uint64]("18446744073709551615")
+			if err != nil || v != 18446744073709551615 {
+				t.Errorf("parseSliceElement[uint64] max = %d, %v", v, err)
 			}
 		})
-	}
+
+		t.Run("whitespace is trimmed before parsing", func(t *testing.T) {
+			v, err := parseSliceElement[int]("  42\t")
+			if err != nil || v != 42 {
+				t.Errorf("parseSliceElement[int] with whitespace = %d, %v", v, err)
+			}
+		})
+	})
+}
+
+// TestParseCommaSeparated pins quoted-element splitting, whitespace
+// semantics, and default-value fallback in one suite. Quoted elements — the
+// form Marshal emits for slice elements containing ',' or '"' — must split
+// back as single elements (see internal.SplitQuotedComma, the parse-side
+// counterpart of valueToString's quoting); only UNQUOTED elements are
+// trimmed (the GEN-001 alignment with the struct-mapping path); and empty or
+// unparseable input falls back to the caller's default, dropping blank
+// segments.
+func TestParseCommaSeparated(t *testing.T) {
+	t.Run("quoted elements split as single elements", func(t *testing.T) {
+		got := parseCommaSeparated[string](`"a,b", "he said \"hi\"", plain`)
+		want := []string{"a,b", `he said "hi"`, "plain"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("parseCommaSeparated() = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("quoted whitespace preserved, unquoted trimmed", func(t *testing.T) {
+		got := parseCommaSeparated[string](`a , "b "`)
+		want := []string{"a", "b "}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("parseCommaSeparated() = %#v, want %#v", got, want)
+		}
+
+		// Unquoted elements still trim on both sides.
+		got = parseCommaSeparated[string](`  a  ,  b  `)
+		want = []string{"a", "b"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("parseCommaSeparated() = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("fallback and blank segments", func(t *testing.T) {
+		def := []int{7}
+
+		tests := []struct {
+			name  string
+			value string
+			def   []int // nil = call WITHOUT the variadic default argument
+			want  []int
+		}{
+			{"empty without default", "", nil, nil},
+			{"empty with default", "", def, def},
+			// PIN (unified with "", AD-002 #13): a whitespace-only string trims
+			// to no elements, which is the same "no data" as the empty string —
+			// it takes the default-value branch instead of returning a non-nil
+			// empty slice (the pre-fix contract difference between the two
+			// spellings).
+			{"whitespace-only without default", " ", nil, nil},
+			{"whitespace-only with default", " ", def, def},
+			{"invalid element without default", "1,bad,3", nil, nil},
+			{"invalid element with default", "1,bad,3", def, def},
+			{"blank segments dropped", " 1 , , 2 ,", nil, []int{1, 2}},
+			{"all valid", "1,2,3", nil, []int{1, 2, 3}},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				// The no-default rows must OMIT the variadic argument entirely:
+				// passing a nil slice would still count as one (empty) default,
+				// taking the len(defaultValue) > 0 branches for the wrong reason.
+				var got []int
+				if tt.def == nil {
+					got = parseCommaSeparated[int](tt.value)
+				} else {
+					got = parseCommaSeparated(tt.value, tt.def)
+				}
+				if tt.want == nil && got != nil {
+					t.Fatalf("parseCommaSeparated(%q) = %v, want nil", tt.value, got)
+				}
+				if tt.want != nil && !reflect.DeepEqual(got, tt.want) {
+					t.Fatalf("parseCommaSeparated(%q) = %v, want %v", tt.value, got, tt.want)
+				}
+			})
+		}
+	})
 }
 
 // ============================================================================
@@ -1601,24 +1610,59 @@ func TestUnmarshalStruct_PropagatesParseError(t *testing.T) {
 // TestUnmarshalMap_FormatAutoFallback pins the auto-detection fallback: data
 // whose first meaningful line matches no format signature (no ": ", no "=")
 // and comment/blank-only data both default to FormatEnv parsing.
-func TestUnmarshalMap_FormatAutoFallback(t *testing.T) {
+// TestUnmarshalMap_FormatAuto pins FormatAuto's behavior in one table: data
+// with no format signature (plain words, comments-only) parses as an empty
+// .env instead of erroring, and the classifier picks the right parser for
+// ambiguous shapes (a ".env line whose value contains ": " classifies as
+// .env; a YAML mapping whose value contains "=" classifies as YAML; a bare
+// "key:" line with an empty value — the canonical start of a YAML block —
+// classifies as YAML instead of falling through to .env).
+func TestUnmarshalMap_FormatAuto(t *testing.T) {
 	tests := []struct {
-		name string
-		data string
-		want map[string]string
+		name      string
+		data      string
+		wantKeys  map[string]string
+		wantEmpty bool // empty result expected (no keys)
 	}{
-		{"content with no format signature", "plainword", map[string]string{}},
-		{"comments and blanks only", "# a comment\n\n# another\n", map[string]string{}},
+		{"content with no format signature", "plainword", map[string]string{}, true},
+		{"comments and blanks only", "# a comment\n\n# another\n", map[string]string{}, true},
+		{
+			"env line with colon-space in value",
+			"GREETING=hello: world",
+			map[string]string{"GREETING": "hello: world"},
+			false,
+		},
+		{
+			"YAML mapping with = in value",
+			"connection: host=db\n",
+			map[string]string{"CONNECTION": "host=db"},
+			false,
+		},
+		{
+			"YAML block with empty-value first key",
+			"server:\n  port: 1\n",
+			map[string]string{"SERVER_PORT": "1"},
+			false,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := UnmarshalMap(tt.data, FormatAuto)
 			if err != nil {
-				t.Fatalf("UnmarshalMap() error = %v", err)
+				t.Fatalf("UnmarshalMap(%q) error = %v", tt.data, err)
 			}
-			if len(got) != len(tt.want) {
-				t.Errorf("UnmarshalMap() = %v, want %v", got, tt.want)
+			if tt.wantEmpty && len(got) != 0 {
+				t.Errorf("UnmarshalMap(%q) = %v, want an empty map", tt.data, got)
+				return
+			}
+			for k, want := range tt.wantKeys {
+				if got[k] != want {
+					t.Errorf("UnmarshalMap(%q)[%s] = %q, want %q", tt.data, k, got[k], want)
+				}
+			}
+			if len(got) != len(tt.wantKeys) {
+				t.Errorf("UnmarshalMap(%q) = %v, want keys %v", tt.data, got, tt.wantKeys)
 			}
 		})
 	}
@@ -1792,28 +1836,230 @@ func TestUnmarshalMap_YAMLOddIndents(t *testing.T) {
 // classifies as YAML), and a bare "key:" line with an empty value — the
 // canonical start of a YAML block — classifies as YAML instead of falling
 // through to .env.
-func TestUnmarshalMap_FormatAutoDetection(t *testing.T) {
-	m, err := UnmarshalMap("GREETING=hello: world\n", FormatAuto)
+
+// TestUnmarshalMap_MaxDepthOneLoadsFlatDocuments pins the depth clamp: a
+// literal JSONMaxDepth/YAMLMaxDepth of 1 passes Config.Validate, but the
+// flattener checks depth at entry for every value (leaves sit at walker
+// depth >= 1), so a flat document previously failed with a depth error —
+// a validated configuration that could not load anything. Depth 1 now
+// degrades to "one container level", the shallowest useful setting.
+func TestUnmarshalMap_MaxDepthOneLoadsFlatDocuments(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Filenames = nil
+	cfg.JSONMaxDepth = 1
+	cfg.YAMLMaxDepth = 1
+
+	m, err := UnmarshalMapWithConfig(cfg, `{"host":"example.com","port":"8080"}`, FormatJSON)
 	if err != nil {
-		t.Fatalf("UnmarshalMap(.env with colon-space in value) error = %v", err)
+		t.Fatalf("UnmarshalMapWithConfig(JSON, depth 1) error = %v; flat documents must load", err)
 	}
-	if m["GREETING"] != "hello: world" {
-		t.Errorf("GREETING = %q, want %q (must classify as .env)", m["GREETING"], "hello: world")
+	if m["HOST"] != "example.com" || m["PORT"] != "8080" {
+		t.Errorf("flat JSON result = %v, want host/port entries", m)
 	}
 
-	m, err = UnmarshalMap("connection: host=db\n", FormatAuto)
+	m, err = UnmarshalMapWithConfig(cfg, "host: example.com\nport: 8080\n", FormatYAML)
 	if err != nil {
-		t.Fatalf("UnmarshalMap(YAML with = in value) error = %v", err)
+		t.Fatalf("UnmarshalMapWithConfig(YAML, depth 1) error = %v; flat documents must load", err)
 	}
-	if m["CONNECTION"] != "host=db" {
-		t.Errorf("CONNECTION = %q, want %q (must classify as YAML)", m["CONNECTION"], "host=db")
+	if m["HOST"] != "example.com" || m["PORT"] != "8080" {
+		t.Errorf("flat YAML result = %v, want host/port entries", m)
 	}
 
-	m, err = UnmarshalMap("server:\n  port: 1\n", FormatAuto)
-	if err != nil {
-		t.Fatalf("UnmarshalMap(YAML block with empty-value first key) error = %v", err)
+	// Deep documents still enforce the (clamped) limit: the flattened depth
+	// of the leaf is 3, beyond the clamped 2.
+	if _, err := UnmarshalMapWithConfig(cfg, `{"a":{"b":{"c":"deep"}}}`, FormatJSON); err == nil {
+		t.Error("depth-3 nesting must still exceed the clamped limit of 1 container level")
 	}
-	if m["SERVER_PORT"] != "1" {
-		t.Errorf("SERVER_PORT = %q, want %q (bare key: line must classify as YAML)", m["SERVER_PORT"], "1")
+}
+
+// ============================================================================
+// Component boundary unit pins (FIX-001 coverage pass)
+// ============================================================================
+
+// keyOnlyValidator implements only internal.KeyValidator, so the factory's
+// cached-adapter builder must take its minimal-validator wrapper branch.
+type keyOnlyValidator struct{ called bool }
+
+func (v *keyOnlyValidator) ValidateKey(string) error {
+	v.called = true
+	return nil
+}
+
+// TestComponentFactory_Adapters_MinimalComponents drives the cached-adapter
+// builders' fallback branches directly: a factory holding minimal components
+// (which construction never produces, since customs are wrapped and built-ins
+// satisfy the full interfaces) must come out wrapped in the interface
+// adapters, with calls still delegating.
+func TestComponentFactory_Adapters_MinimalComponents(t *testing.T) {
+	cfg := DefaultConfig()
+	factory := cfg.buildComponentFactory()
+	defer func() { _ = factory.Close() }() // best-effort cleanup
+
+	factory.validator = &keyOnlyValidator{}
+	v := factory.buildValidatorAdapter()
+	if _, ok := v.(*validatorInterfaceWrapper); !ok {
+		t.Fatalf("buildValidatorAdapter() = %T, want *validatorInterfaceWrapper", v)
+	}
+	if err := v.ValidateKey("TEST_KEY"); err != nil {
+		t.Errorf("wrapped ValidateKey() error = %v, want delegated nil", err)
+	}
+	// The adapter fills the missing capabilities per its documented contract.
+	if err := v.ValidateRequired(map[string]bool{"K": true}); !errors.Is(err, ErrValidateRequiredUnsupported) {
+		t.Errorf("wrapped ValidateRequired() = %v, want ErrValidateRequiredUnsupported", err)
+	}
+
+	// minimalOnlyAuditor (panic_safety_test.go) implements LogError only.
+	factory.auditor = &minimalOnlyAuditor{}
+	a := factory.buildAuditorAdapter()
+	if _, ok := a.(*auditorInterfaceWrapper); !ok {
+		t.Fatalf("buildAuditorAdapter() = %T, want *auditorInterfaceWrapper", a)
+	}
+	if err := a.LogError(ActionSet, "K", "r"); err != nil {
+		t.Errorf("wrapped LogError() error = %v, want delegated nil", err)
+	}
+
+	// The healthy full-component path returns the components unwrapped.
+	fullCfg := DefaultConfig()
+	fullFactory := fullCfg.buildComponentFactory()
+	defer func() { _ = fullFactory.Close() }() // best-effort cleanup
+	if fv := fullFactory.buildValidatorAdapter(); fv == nil {
+		t.Error("buildValidatorAdapter() = nil for the built-in validator")
+	}
+	if fa, ok := fullFactory.buildAuditorAdapter().(*internal.Auditor); !ok || fa == nil {
+		t.Errorf("buildAuditorAdapter() = %T, want the built-in *internal.Auditor unwrapped", fullFactory.buildAuditorAdapter())
+	}
+}
+
+// TestNeedsRequiredCheck pins both branches of the parse-time required-check
+// gate: capability-less validators keep the conservative always-check, a
+// validator reporting no required keys skips it, and the wrapped form reads
+// through the wrapper's capability snapshot.
+func TestNeedsRequiredCheck(t *testing.T) {
+	if !needsRequiredCheck(&minimalMockValidator{}) {
+		t.Error("needsRequiredCheck(capability-less) = false, want true (conservative default)")
+	}
+	if needsRequiredCheck(newRecoveringValidator(&capabilityProbeValidator{reqKeys: false})) {
+		t.Error("needsRequiredKeys=false wrapped) = true, want false (capability forwarded)")
+	}
+	if !needsRequiredCheck(newRecoveringValidator(&capabilityProbeValidator{reqKeys: true})) {
+		t.Error("needsRequiredKeys=true wrapped) = false, want true")
+	}
+}
+
+// TestClearInternCache pins the exported cache reset: after clearing, parsing
+// still produces identical results (the cache is a pure optimization), and a
+// subsequent parse repopulates it without error.
+func TestClearInternCache(t *testing.T) {
+	yamlData := "alpha: 1\nbeta: two\ngamma: ${alpha}\n"
+	cfg := DefaultConfig()
+	cfg.ExpandVariables = true
+
+	first, err := UnmarshalMapWithConfig(cfg, yamlData, FormatYAML)
+	if err != nil {
+		t.Fatalf("parse before clear: err = %v", err)
+	}
+
+	ClearInternCache()
+
+	second, err := UnmarshalMapWithConfig(cfg, yamlData, FormatYAML)
+	if err != nil {
+		t.Fatalf("parse after clear: err = %v", err)
+	}
+	if len(first) != len(second) {
+		t.Fatalf("map size changed across cache clear: %d vs %d", len(first), len(second))
+	}
+	for k, v := range first {
+		if second[k] != v {
+			t.Errorf("key %s = %q after clear, want %q", k, second[k], v)
+		}
+	}
+}
+
+// closeTrackingWriter records whether Close was called — the observation
+// point for one-shot audit-plumbing ownership.
+type closeTrackingWriter struct {
+	buf    strings.Builder
+	closed bool
+}
+
+func (w *closeTrackingWriter) Write(p []byte) (int, error) {
+	if w.closed {
+		return 0, errors.New("write on closed writer")
+	}
+	return w.buf.Write(p)
+}
+
+func (w *closeTrackingWriter) Close() error {
+	w.closed = true
+	return nil
+}
+
+// TestOneShot_DoesNotCloseUserAuditHandler pins the one-shot ownership rule:
+// UnmarshalMapWithConfig / UnmarshalYAMLDocumentsWithConfig never close
+// user-owned audit plumbing. Factory.Close tears the auditor down (and
+// through it the handler's writer); the skip guard previously covered only
+// CustomAuditor, so a shared AuditHandler was closed as a side effect of the
+// FIRST call returning and every later call's audit events were silently
+// dropped.
+func TestOneShot_DoesNotCloseUserAuditHandler(t *testing.T) {
+	w := &closeTrackingWriter{}
+	cfg := DefaultConfig()
+	cfg.AuditHandler = NewJSONAuditHandler(w)
+	cfg.AuditEnabled = true
+
+	for i := 1; i <= 2; i++ {
+		if _, err := UnmarshalMapWithConfig(cfg, "A=1\n", FormatEnv); err != nil {
+			t.Fatalf("call %d: UnmarshalMapWithConfig() error = %v", i, err)
+		}
+	}
+	if w.closed {
+		t.Error("one-shot parse closed the user-supplied AuditHandler's writer")
+	}
+	if w.buf.Len() == 0 {
+		t.Error("no audit events recorded — the handler was dead by the second call")
+	}
+
+	// Same rule for the multi-document one-shot.
+	if _, err := UnmarshalYAMLDocumentsWithConfig(cfg, "a: 1\n"); err != nil {
+		t.Fatalf("UnmarshalYAMLDocumentsWithConfig() error = %v", err)
+	}
+	if w.closed {
+		t.Error("multi-document one-shot parse closed the user-supplied AuditHandler's writer")
+	}
+}
+
+// TestUnmarshalYAMLDocumentsWithConfig_ZeroAndFactoryError pins the one-shot
+// multi-document API's remaining branches: a passed zero Config is replaced
+// by DefaultConfig, and a parser factory returning an error makes the call
+// fail — with the parser the factory handed back alongside the error CLOSED
+// (createParsers' resource-cleanup branch for erroring factories).
+func TestUnmarshalYAMLDocumentsWithConfig_ZeroAndFactoryError(t *testing.T) {
+	docs, err := UnmarshalYAMLDocumentsWithConfig(Config{}, "a: 1\n---\nb: 2\n")
+	if err != nil {
+		t.Fatalf("UnmarshalYAMLDocumentsWithConfig(zero Config) error = %v", err)
+	}
+	if len(docs) != 2 || docs[0]["A"] != "1" || docs[1]["B"] != "2" {
+		t.Errorf("docs = %v, want two documents through the default config", docs)
+	}
+
+	factoryErr := errors.New("factory boom")
+	closed := false
+	if err := ForceRegisterParser(FormatYAML, func(cfg Config, factory *ComponentFactory) (EnvParser, error) {
+		return closableParser{closed: &closed}, factoryErr // parser AND error: the parser must be closed
+	}); err != nil {
+		t.Fatalf("ForceRegisterParser() error = %v", err)
+	}
+	defer func() {
+		// Restore the built-in YAML parser — the registry is process-global.
+		_ = ForceRegisterParser(FormatYAML, func(cfg Config, factory *ComponentFactory) (EnvParser, error) {
+			return newYAMLParserWithFactory(cfg, factory)
+		})
+	}()
+
+	if _, err := UnmarshalYAMLDocumentsWithConfig(DefaultConfig(), "a: 1\n"); err == nil || !errors.Is(err, factoryErr) {
+		t.Errorf("UnmarshalYAMLDocumentsWithConfig(failing factory) = %v, want the factory error", err)
+	}
+	if !closed {
+		t.Error("parser returned alongside the factory error was not closed")
 	}
 }
