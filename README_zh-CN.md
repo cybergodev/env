@@ -444,9 +444,9 @@ jsonString, _ := env.Marshal(data, env.FormatJSON)      // JSON
 yamlString, _ := env.Marshal(data, env.FormatYAML)      // YAML
 
 // 字符串解析为 Map
-m, _ := env.UnmarshalMap("PORT=8080\nDEBUG=true")           // .env 格式
-m, _ := env.UnmarshalMap(`{"port": 8080}`, env.FormatJSON)  // JSON
-m, _ := env.UnmarshalMap(yamlString, env.FormatAuto)        // 自动检测
+envMap, _ := env.UnmarshalMap("PORT=8080\nDEBUG=true")              // .env 格式
+jsonMap, _ := env.UnmarshalMap(`{"port": 8080}`, env.FormatJSON)    // JSON
+autoMap, _ := env.UnmarshalMap(yamlString, env.FormatAuto)          // 自动检测
 
 // Struct <-> Map 转换
 m, _ := env.MarshalStruct(&config)          // 结构体转 map
@@ -458,7 +458,7 @@ env.UnmarshalStruct("PORT=8080\nDEBUG=true", &config, env.FormatEnv)
 // 多文档 YAML 流：每个文档返回一个扁平化 map
 // （以 '---' 分隔；'...' 结束文档；空文档被跳过）
 docs, _ := env.UnmarshalYAMLDocuments("a: 1\n---\nb: 2\n")
-docs, _ := env.UnmarshalYAMLDocumentsWithConfig(cfg, yamlStream)
+docsCfg, _ := env.UnmarshalYAMLDocumentsWithConfig(cfg, yamlStream)
 
 // 多文档流：每次调用处理一个文档
 dec, _ := env.NewYAMLDecoder(r)   // Decode / DecodeInto，结束时返回 io.EOF
@@ -570,6 +570,7 @@ defer secret.Release()
 | `IsClosed()` | 检查是否已关闭 |
 | `IsMemoryLocked()` | 检查内存是否受保护（防止交换到磁盘） |
 | `MemoryLockError()` | 获取内存锁定失败的错误信息 |
+| `MarshalJSON()` / `MarshalText()` | 受控序列化输出——基于反射的序列化器（`json.Marshal`、文本编码器）拿不到明文 |
 
 > **`Release()` 指针生命周期注意事项。** `Release()` 会把清零后的对象归还到
 > 内部池以便复用。在 `Release` 之后仍被保留的指针，可能被之后的
@@ -577,14 +578,14 @@ defer secret.Release()
 > 悬垂指针读取到的是别人的值。凡无法保证指针生命周期的场景请改用 `Close()`
 > （清零但不归还池）；绝不把 SecureValue 指针共享到持有其释放权的作用域之外。
 > 参见 [docs/SECURITY.md](docs/SECURITY.md)。
-| `MarshalJSON()` / `MarshalText()` | 受控序列化输出——基于反射的序列化器（`json.Marshal`、文本编码器）拿不到明文 |
 
 ---
 
 ## 📝 审计日志
 
 ```go
-auditFile, err := os.Create("audit.log")
+// 0600: the audit log holds operational metadata — keep it owner-only
+auditFile, err := os.OpenFile("audit.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 if err != nil {
     log.Fatal(err)
 }
@@ -604,8 +605,11 @@ defer loader.Close()
 if err := loader.LoadFiles("app.env"); err != nil {
     log.Fatal(err)
 }
-// 输出: {"timestamp":"...","action":"parse","reason":"parsed: app.env","success":true,"duration_ns":150000}
-//       {"timestamp":"...","action":"set","key":"[MASKED]","reason":"loaded","success":true,"masked":true}
+// 输出（每个事件一行 JSON）：
+// {"timestamp":"...","action":"parse","reason":"parsed: app.env","success":true}
+// {"timestamp":"...","action":"set","key":"[MASKED]","reason":"loaded","success":true,"masked":true}
+// {"timestamp":"...","action":"file_access","reason":"file loaded: app.env","success":true,"duration_ns":8630600}
+// {"timestamp":"...","action":"load","reason":"loaded files","success":true,"duration_ns":8630600}
 //
 // 敏感键（如 API_KEY）在审计输出中会被掩码为 [MASKED]。
 ```
@@ -680,19 +684,22 @@ env.DetectFormat("config.yaml")  // FormatYAML（String() → "yaml"）
 自动检测的模式（不区分大小写）：
 
 ```
-password, secret, token, credential, passphrase,
-api_key, apikey, access_key, secret_key, private_key,
-private, auth, session, cookie,
-encryption_key, signing_key, connection_string,
-database_url, db_password, ssn, credit_card,
-mnemonic, seed, recovery, wallet, service_account,
-authorization
+password, passwd, pass, passcode, secret, token, auth, credential, passphrase,
+session, cookie, api_key, apikey, access_key, secret_key, private_key,
+private, encryption_key, signing_key, cert, salt, nonce,
+ssn, credit_card, card_number, cvv, pan,
+mnemonic, seed, recovery, wallet,
+connection_string, database_url, db_password, dsn,
+pwd, username, aws_secret, azure_key, gcp_key,
+service_account, authorization
 ```
 
-> **注意：** 以上为代表性子集，完整列表包含 51 个模式。
+> **注意：** 以上为代表性子集，完整列表包含 58 个模式（见
+> [docs/SECURITY.md](docs/SECURITY.md)）。
 > 匹配不区分大小写；绝大多数模式按子串匹配（例如 `MY_API_KEY` 因包含 `API_KEY` 而匹配），
-> 但 `AUTH`、`PAN`、`PWD`、`USERNAME` 四个短模式仅在标识符边界匹配，
-> 因此 `AUTHOR`、`EXPAND` 这类键不会被误判为敏感。
+> 但 `AUTH`、`PAN`、`PWD`、`PASS`、`USERNAME` 五个短模式仅在标识符边界匹配——
+> 因此 `AUTHOR`、`COMPASS`、`BYPASS` 不会被误判，而 `DB_AUTH`、`MYSQL_PWD`
+> 以及 `PASS1` 这类数字后缀拼写仍然会被标记。
 
 ---
 
@@ -735,7 +742,7 @@ cfg.AllowedKeys    = []string{"PORT", "DEBUG"}  // 空 = 允许所有
 cfg.ForbiddenKeys  = []string{"PATH"}           // 阻止危险键
 cfg.ValidateValues = true
 cfg.ValidateUTF8   = true
-cfg.KeyPattern     = nil                  // nil = built-in fast key check
+cfg.KeyPattern     = nil                  // nil = 内建快速键检查；设置时必须锚定（^...$），且对所有格式与 Set 生效
 
 // === 安全限制（LimitsConfig）===
 cfg.MaxFileSize       = 8 << 20   // 8 MB
@@ -800,6 +807,7 @@ cfg.AuditHandler = env.NewJSONAuditHandler(os.Stdout) // 仅演示；生产环�
 | MaxVariables | 1,000 | 10,000 |
 | MaxExpansionDepth | 5 | 20 |
 | JSONMaxDepth / YAMLMaxDepth | 16 | 100 |
+| YAML token 数 / JSON 节点数（解析聚合硬上限） | — | 200,000 |
 
 > **行长限制的适用范围：** `MaxLineLength` 对所有格式生效，包括 JSON 与 YAML。
 > 压缩为单行的 JSON（minified）在检查中算作一行，必须落在该限制内——其硬上限
@@ -1034,14 +1042,14 @@ go run ./examples/01_quickstart
 | 示例 | 描述 |
 |:-----|:-----|
 | [01_quickstart](examples/01_quickstart/) | 全局模式基础：`Load`、类型访问器、`Lookup`、`Set` |
-| [02_loader_config](examples/02_loader_config/) | 实例模式、配置预设、前缀过滤、必需键、生命周期 |
+| [02_loader_config](examples/02_loader_config/) | 实例模式、配置预设、前缀过滤、必需键、生命周期、JSON/YAML 值选项 |
 | [03_type_access](examples/03_type_access/) | 所有类型 getter：string、int、bool、duration、float、uint、slice（全局 + 实例） |
 | [04_struct_mapping](examples/04_struct_mapping/) | `env` 标签结构体序列化/反序列化、嵌套结构体、默认值 |
 | [05_secure_values](examples/05_secure_values/) | `SecureValue` 生命周期、`Close` 与 `Release`、JSON 掩码、内存锁定 |
 | [06_audit_logging](examples/06_audit_logging/) | JSON、Channel 和 Log 审计处理器、`AuditEvent` 字段 |
 | [07_marshal_unmarshal](examples/07_marshal_unmarshal/) | 格式转换：map ↔ string、struct ↔ map、多格式输出、重复键策略 |
 | [08_utilities](examples/08_utilities/) | 内省（`Keys`/`All`/`Len`）、脱敏、格式检测 |
-| [09_error_handling](examples/09_error_handling/) | 哨兵错误（`errors.Is`）、类型化错误（`errors.As`）、键策略、展开错误 |
+| [09_error_handling](examples/09_error_handling/) | 哨兵错误（`errors.Is`）、类型化错误（`errors.AsType`）、键策略、展开错误（环 + 深度超限） |
 | [10_concurrency](examples/10_concurrency/) | 并发读、写和混合访问 |
 | [11_advanced](examples/11_advanced/) | 变量展开（含 file-only 作用域）、多文件覆盖、前缀过滤、全局加载器控制 |
 | [12_extensibility](examples/12_extensibility/) | 自定义解析器注册（`RegisterParser`）、接口化消费（`EnvGetter`）、自定义组件 |

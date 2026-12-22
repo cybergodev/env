@@ -103,7 +103,9 @@ func demonstrateMemoryLock() {
 
 	sv, err := env.NewSecureValueStrict("needs_mlock")
 	if err != nil {
-		fmt.Printf("  Lock failed (expected without privileges): %v\n", err)
+		// Platform-dependent: Linux needs CAP_IPC_LOCK or a raised
+		// `ulimit -l`; Windows VirtualLock succeeds without privilege.
+		fmt.Printf("  Lock failed: %v\n", err)
 	} else {
 		fmt.Printf("  Locked: %v\n", sv.IsMemoryLocked())
 		_ = sv.Close() // best-effort cleanup

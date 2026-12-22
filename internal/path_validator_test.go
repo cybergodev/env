@@ -191,15 +191,24 @@ func TestCheckReservedDeviceNames(t *testing.T) {
 		{"CON.txt", "CON.txt", true},
 		{"CON:", "CON:", true},
 
-		// COM/LPT ports (4-char reserved)
+		// COM/LPT ports (4-char reserved). COM0/LPT0 are reserved too on
+		// current Windows ("Naming a file", Windows 11 24H2+).
+		{"COM0", "COM0", true},
 		{"COM1", "COM1", true},
 		{"COM5", "COM5", true},
 		{"COM9", "COM9", true},
+		{"LPT0", "LPT0", true},
 		{"LPT1", "LPT1", true},
 		{"LPT9", "LPT9", true},
 		{"com1 lowercase", "com1", true},
 		{"COM1.txt", "COM1.txt", true},
 		{"COM1:", "COM1:", true}, // colon counts as an extension separator
+		// Superscript spellings (U+00B9/U+00B2/U+00B3) also resolve to
+		// devices on current Windows.
+		{"COM superscript 1", "COM\xC2\xB9", true},
+		{"COM superscript 3", "COM\xC2\xB3", true},
+		{"LPT superscript 2", "LPT\xC2\xB2", true},
+		{"COM superscript 4 is ordinary", "COM\xC2\xB4", false},
 
 		// Pseudo devices
 		{"CONIN$", "CONIN$", true},
@@ -209,8 +218,7 @@ func TestCheckReservedDeviceNames(t *testing.T) {
 		// Non-reserved
 		{"CONFIG", "CONFIG", false},
 		{"COMPANY", "COMPANY", false},
-		{"COM10", "COM10", false}, // COM10 is not reserved (only COM1-9)
-		{"COM0", "COM0", false},   // COM0 is not reserved (only COM1-9)
+		{"COM10", "COM10", false}, // COM10 is not reserved (only COM0-9)
 
 		// Windows strips trailing spaces and dots from each component
 		// before resolving names, so these all address the device — the
@@ -395,35 +403,60 @@ func TestPathValidator_SymlinkResolution(t *testing.T) {
 	})
 }
 
-// TestValidateStatic pins the disk-free half of Validate (D-002/MAJ-2):
-// every lexical rule fires exactly as in Validate, and the check makes no
-// syscalls (the symlink leg belongs to Validate alone). Injected file
-// systems validate through this rule set, so their outcomes must not depend
-// on host-disk state.
+// TestValidateStatic is the canonical ValidateStatic rule table
+// (D-002/MAJ-2): every lexical rule fires exactly as in Validate, and the
+// check makes no syscalls (the symlink leg belongs to Validate alone).
+// Injected file systems validate through this rule set, so their outcomes
+// must not depend on host-disk state.
+//
+// The two GOOS-gated rules carry a winReason (the Windows expectation);
+// everywhere else those spellings are legal relative filenames and the row
+// accepts.
 func TestValidateStatic(t *testing.T) {
 	v := NewPathValidator(PathValidatorConfig{})
 
 	tests := []struct {
-		name       string
-		filename   string
-		wantReason string // substring of SecurityError.Reason; "" means accept
+		name      string
+		filename  string
+		reason    string // SecurityError.Reason substring; "" means accept
+		winReason string // Windows expectation; "" = same as reason
 	}{
-		{"valid relative path", "config/.env", ""},
-		{"empty filename", "", "empty filename"},
-		{"null byte", "a\x00.env", "null byte"},
-		{"url encoding", "a%2e.env", "URL encoded"},
-		{"control character", "a\nb.env", "control character"},
-		{"unc path", `\\server\share`, "UNC path"},
-		{"network path", "//server/share", "network path"},
-		{"rooted path", "/etc/passwd", "rooted path"},
-		{"backslash-rooted path", `\Windows\win.ini`, "rooted path"},
-		{"traversal", "../escape.env", "path traversal"},
-		{"reserved device in subdir", "subdir/CON", "reserved device"},
+		// Accepted shapes.
+		{"valid relative path", "config/.env", "", ""},
+		{"legit relative path", "config/app.env", "", ""},
+		{"device-prefixed ordinary name", "config.env", "", ""},
+		{"dot-relative path", "./config.env", "", ""},
+		{"tab is a legal filename byte", "my\tconfig.env", "", ""},
+		{"interior dots are data", "my..file.env", "", ""},
+
+		// Lexical rules (platform-independent).
+		{"empty filename", "", "empty filename", ""},
+		{"null byte", "a\x00.env", "null byte", ""},
+		{"url encoding", "a%2e.env", "URL encoded", ""},
+		{"plain percent", "50%off.env", "URL encoded", ""},
+		{"control character", "a\nb.env", "control character", ""},
+		{"unc path", `\\server\share`, "UNC path", ""},
+		{"network path", "//server/share", "network path", ""},
+		{"rooted path", "/etc/passwd", "rooted path", ""},
+		{"backslash-rooted path", `\Windows\win.ini`, "rooted path", ""},
+		{"dotdot traversal", "../escape.env", "path traversal", ""},
+		{"interior traversal", "a/../../config.env", "path traversal", ""},
+		{"reserved device", "CON", "reserved device", ""},
+		{"reserved device with extension", "NUL.txt", "reserved device", ""},
+		{"reserved device in subdir", "subdir/CON", "reserved device", ""},
+
+		// GOOS-gated rules: rejected on Windows, legal relative names on Unix.
+		{"drive letter", `C:\app\.env`, "", "drive letter"},
+		{"alternate data stream", "config.env:hidden", "", "alternate data stream"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			wantReason := tt.reason
+			if runtime.GOOS == "windows" && tt.winReason != "" {
+				wantReason = tt.winReason
+			}
 			err := v.ValidateStatic(tt.filename)
-			if tt.wantReason == "" {
+			if wantReason == "" {
 				if err != nil {
 					t.Errorf("ValidateStatic(%q) error = %v, want nil", tt.filename, err)
 				}
@@ -436,9 +469,44 @@ func TestValidateStatic(t *testing.T) {
 			if !errors.As(err, &secErr) {
 				t.Fatalf("ValidateStatic(%q) error = %T, want *SecurityError", tt.filename, err)
 			}
-			if !strings.Contains(secErr.Reason, tt.wantReason) {
-				t.Errorf("ValidateStatic(%q) reason = %q, want containing %q", tt.filename, secErr.Reason, tt.wantReason)
+			if !strings.Contains(secErr.Reason, wantReason) {
+				t.Errorf("ValidateStatic(%q) reason = %q, want containing %q", tt.filename, secErr.Reason, wantReason)
 			}
 		})
+	}
+}
+
+// TestValidateFilePathStaticFunc consolidates the ValidateStatic wrapper
+// pins: the package-level function delegates to DefaultPathValidator, and
+// the static rules accept everything Validate accepts for symlink-free
+// relative paths (the injected-FS fidelity contract).
+func TestValidateFilePathStaticFunc(t *testing.T) {
+	t.Run("wrapper delegates to DefaultPathValidator", func(t *testing.T) {
+		if err := ValidateFilePathStatic("config.env"); err != nil {
+			t.Errorf("ValidateFilePathStatic(\"config.env\") = %v, want nil", err)
+		}
+		if err := ValidateFilePathStatic("../escape.env"); err == nil {
+			t.Error("ValidateFilePathStatic(\"../escape.env\") = nil, want traversal rejection")
+		}
+	})
+
+	t.Run("static accepts Validate-clean paths", func(t *testing.T) {
+		v := NewPathValidator(PathValidatorConfig{})
+		for _, p := range []string{"config.env", "configs/app.json", "a/b/c.yaml", "app.env"} {
+			if err := v.ValidateStatic(p); err != nil {
+				t.Errorf("ValidateStatic(%q) = %v, want nil", p, err)
+			}
+		}
+	})
+}
+
+// TestPathValidator_RejectsDEL pins DEL (0x7F) rejection parity with the
+// value validator: a byte the value side treats as invalid has no legitimate
+// role in a config filename either (enterprise-round consistency tightening;
+// previously only bytes < 0x20 except tab were rejected here).
+func TestPathValidator_RejectsDEL(t *testing.T) {
+	v := NewPathValidator(PathValidatorConfig{})
+	if err := v.Validate("a\x7Fb.env"); err == nil {
+		t.Fatal("DEL in a filename accepted; want the control-character rejection")
 	}
 }

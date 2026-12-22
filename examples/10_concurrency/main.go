@@ -34,14 +34,12 @@ func main() {
 
 func demonstrateConcurrentReads(loader *env.Loader, n int) {
 	var wg sync.WaitGroup
-	for i := range n {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+	for range n {
+		wg.Go(func() {
 			_ = loader.GetString("APP_NAME")
 			_ = loader.GetInt("APP_PORT")
 			_, _ = loader.Lookup("DB_HOST")
-		}(i)
+		})
 	}
 	wg.Wait()
 	fmt.Printf("  %d concurrent readers: OK\n", n)
@@ -50,14 +48,12 @@ func demonstrateConcurrentReads(loader *env.Loader, n int) {
 func demonstrateConcurrentWrites(loader *env.Loader, n int) {
 	var wg sync.WaitGroup
 	for i := range n {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			key := fmt.Sprintf("CONCURRENT_%d", id)
-			if err := loader.Set(key, fmt.Sprintf("value_%d", id)); err != nil {
+		wg.Go(func() {
+			key := fmt.Sprintf("CONCURRENT_%d", i)
+			if err := loader.Set(key, fmt.Sprintf("value_%d", i)); err != nil {
 				log.Printf("Set %s: %v", key, err)
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 	fmt.Printf("  %d concurrent writers: OK (%d total keys)\n", n, loader.Len())
@@ -66,19 +62,15 @@ func demonstrateConcurrentWrites(loader *env.Loader, n int) {
 func demonstrateMixedAccess(loader *env.Loader, n int) {
 	var wg sync.WaitGroup
 	for i := range n {
-		wg.Add(2)
-
 		// Reader
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_ = loader.GetString("APP_NAME")
-		}()
+		})
 
 		// Writer
-		go func(id int) {
-			defer wg.Done()
-			_ = loader.Set(fmt.Sprintf("MIXED_%d", id), "x")
-		}(i)
+		wg.Go(func() {
+			_ = loader.Set(fmt.Sprintf("MIXED_%d", i), "x")
+		})
 	}
 	wg.Wait()
 	fmt.Printf("  %d mixed read/write goroutines: OK\n", n*2)

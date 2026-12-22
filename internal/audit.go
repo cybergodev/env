@@ -75,6 +75,13 @@ type JSONHandler struct {
 // reached through Loader.Close → Auditor.Close) closes w, so never pass
 // os.Stdout/os.Stderr or another shared stream (see docs/SECURITY.md).
 func NewJSONHandler(w io.Writer) *JSONHandler {
+	// A nil writer would nil-panic on the first Log: through an Auditor that
+	// panic is contained (safeHandlerLog) but every audit event is lost (and
+	// under AuditFailClosed every operation fails); used directly it crashes
+	// the caller. Fall back to stderr, matching NewLogHandler(nil).
+	if w == nil {
+		w = os.Stderr
+	}
 	return &JSONHandler{writer: w}
 }
 
@@ -126,15 +133,22 @@ func NewLogHandler(logger *log.Logger) *LogHandler {
 }
 
 // Log writes an audit event using the logger.
+//
+// SECURITY (SEC-007): action and key are rendered %q (quoted, escapes
+// escaped) like reason and file. Events reach handlers directly through the
+// public Event type too — bypassing the Auditor's key sanitization — and an
+// unquoted key containing a newline would forge the audit records after it
+// (CWE-117). The quoting changes the on-disk line format: consumers parsing
+// this stream must read quoted fields.
 func (h *LogHandler) Log(event Event) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var msg string
 	if event.Key != "" {
-		msg = fmt.Sprintf("action=%s key=%s success=%v reason=%q",
+		msg = fmt.Sprintf("action=%q key=%q success=%v reason=%q",
 			event.Action, event.Key, event.Success, event.Reason)
 	} else {
-		msg = fmt.Sprintf("action=%s success=%v reason=%q",
+		msg = fmt.Sprintf("action=%q success=%v reason=%q",
 			event.Action, event.Success, event.Reason)
 	}
 	if event.File != "" {
@@ -220,6 +234,15 @@ func (h *ChannelHandler) Close() error {
 // CloseableChannelHandler sends audit events to a channel and owns the channel
 // lifecycle. Unlike ChannelHandler, this handler creates its own channel and
 // closes it when Close() is called.
+//
+// DEADLOCK SCOPE: the done-channel unblocking only works when this handler is
+// used DIRECTLY. Behind an Auditor, logEvent holds the auditor's read lock
+// across handler.Log while Close needs the write lock — a Log blocked on a
+// full channel with no consumer wedges Auditor.Close before close(done) can
+// run, exactly like ChannelHandler's documented blocking behavior. Always
+// drain the channel for as long as the handler can receive events (the
+// bufferSize > 0 constructor argument only delays, never removes, that
+// requirement).
 //
 // This is useful when you want the handler to manage the complete lifecycle
 // of the channel, ensuring receivers are properly signaled when the handler
@@ -390,8 +413,9 @@ type Auditor struct {
 	failureMu  sync.Mutex
 	failureErr error
 	// failures counts audit events that never reached their handler
-	// (handler error, panic, or full channel) regardless of fail-closed
-	// mode, so operators can detect a broken audit pipeline.
+	// (handler error, panic, full channel, or a drop in a concurrent
+	// disable/close race window) regardless of fail-closed mode, so
+	// operators can detect a broken audit pipeline.
 	failures atomic.Int64
 }
 
@@ -455,24 +479,49 @@ func NewAuditor(handler Handler, isSensitive IsSensitiveFunc, masker MaskerFunc,
 // the lock without first making every Handler Close-safe.
 func (a *Auditor) logEvent(event *Event, key string) error {
 	event.Timestamp = time.Now()
-	// Compute the sensitive flag from the original key ONCE, before masking,
-	// and share it with maskKey.
+	// Compute the sensitive flag from the ORIGINAL key ONCE, and hand the
+	// ORIGINAL to the masker. Order matters twice over: control bytes are
+	// identifier boundaries for the anchored patterns, so classifying (or
+	// masking with) the sanitized form would miss keys like "DB\nPASS" —
+	// sanitized to "DBPASS", the boundary is gone and a re-classifying
+	// masker (the default MaskValue re-runs IsKey on its key argument)
+	// returns the key in clear.
 	sensitive := key != "" && a.safeIsSensitive(key)
+	masked := a.maskKey(key, sensitive)
+	// SECURITY (SEC-007, key side): sanitize the RENDERED key before it
+	// reaches the event. Keys taken from the validated store never contain
+	// control characters; keys logged on REJECTION (pattern mismatch,
+	// forbidden-key policy) can carry attacker-chosen bytes — a newline in
+	// the text rendering would forge subsequent audit records (CWE-117).
+	// Over-length keys are capped here so a multi-megabyte invalid key
+	// cannot flood the audit log. Valid UTF-8 passes through byte-identical:
+	// bytes < 0x20 and 0x7F are never UTF-8 continuation bytes, so no
+	// interior multibyte sequence can be damaged. Sanitizing last also
+	// bounds the output of a custom masker. This is the single sanitize
+	// point; every downstream consumer (handlers, tests) receives it.
 	event.Masked = sensitive
-	event.Key = a.maskKey(key, sensitive)
+	event.Key = SanitizeKeyForLog(masked)
 	err := safeHandlerLog(a.handler, *event)
 	putAuditEvent(event)
 	if err != nil {
-		a.failures.Add(1)
-		if a.failClosed.Load() {
-			a.failureMu.Lock()
-			if a.failureErr == nil {
-				a.failureErr = err
-			}
-			a.failureMu.Unlock()
-		}
+		a.recordAuditFailure(err)
 	}
 	return err
+}
+
+// recordAuditFailure accounts an event that never reached the handler and
+// arms the fail-closed latch (GEN-001). Shared by the handler-error path
+// (logEvent) and the race-window drop path (acquireLogEvent) so the two
+// accounting semantics cannot drift.
+func (a *Auditor) recordAuditFailure(err error) {
+	a.failures.Add(1)
+	if a.failClosed.Load() {
+		a.failureMu.Lock()
+		if a.failureErr == nil {
+			a.failureErr = err
+		}
+		a.failureMu.Unlock()
+	}
 }
 
 // safeHandlerLog invokes handler.Log with panic protection.
@@ -484,7 +533,10 @@ func (a *Auditor) logEvent(event *Event, key string) error {
 func safeHandlerLog(h Handler, event Event) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("audit handler panicked: %v\n%s", r, debug.Stack())
+			// The panic value is user-chosen (possibly secret-bearing) — mask
+			// before it reaches the returned error, same contract as the root
+			// package's panicError.
+			err = fmt.Errorf("audit handler panicked: %v\n%s", MaskInString(fmt.Sprint(r)), debug.Stack())
 		}
 	}()
 	return h.Log(event)
@@ -495,7 +547,7 @@ func safeHandlerLog(h Handler, event Event) (err error) {
 func safeHandlerClose(h Handler) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("audit handler panicked during Close: %v\n%s", r, debug.Stack())
+			err = fmt.Errorf("audit handler panicked during Close: %v\n%s", MaskInString(fmt.Sprint(r)), debug.Stack())
 		}
 	}()
 	return h.Close()
@@ -514,6 +566,14 @@ func (a *Auditor) acquireLogEvent() (*Event, bool) {
 	// SetEnabled(false) or Close().
 	if !a.enabled.Load() {
 		a.mu.RUnlock()
+		// GEN-001: the caller passed the fast path, so the event was emitted
+		// while auditing was still enabled — this drop happened in the race
+		// window of a concurrent disable/close, which is not a clean disable.
+		// Account it like every other event that never reached the handler
+		// and arm the fail-closed latch (logEvent parity): a compliance
+		// caller must not lose the event silently with a nil error.
+		a.recordAuditFailure(fmt.Errorf(
+			"audit event dropped in a disable/close race window (event emitted while auditing was enabled)"))
 		return nil, false
 	}
 	return getAuditEvent(), true
@@ -638,9 +698,10 @@ func (a *Auditor) TakeFailure() error {
 }
 
 // Failures returns how many audit events never reached their handler
-// (handler error, panic, or full channel) since the auditor was created,
-// regardless of fail-closed mode. A non-zero value on a healthy system
-// indicates a broken or overloaded audit pipeline.
+// (handler error, panic, full channel, or a drop in a concurrent
+// disable/close race window) since the auditor was created, regardless of
+// fail-closed mode. A non-zero value on a healthy system indicates a broken
+// or overloaded audit pipeline.
 func (a *Auditor) Failures() int64 {
 	return a.failures.Load()
 }
@@ -657,6 +718,25 @@ func (a *Auditor) maskKey(key string, sensitive bool) string {
 		return a.safeMaskSensitive(key, key)
 	}
 	return key
+}
+
+// maxAuditKeyLength caps the key text carried by one audit event. It equals
+// HardMaxKeyLength, so every valid store key fits untruncated; anything
+// longer was rejected before it could become one.
+const maxAuditKeyLength = 1024
+
+// SanitizeKeyForLog strips control characters (C0 controls and DEL,
+// including newline, tab and carriage return) from a key destined for logs,
+// audit events or error fields, and caps its length at maxAuditKeyLength.
+// The fast path returns the input unchanged — the shape every validated
+// store key has — so the per-event cost is one linear scan. The truncation
+// may cut the final multibyte rune mid-sequence; the cap bounds log flood,
+// and a mangled trailing rune on an over-length rejected key is acceptable.
+// Byte policy lives in stripControlChars (shared with removeControlChars)
+// so the sanitizers cannot drift again.
+func SanitizeKeyForLog(key string) string {
+	cleaned, _ := stripControlChars(key, 0, maxAuditKeyLength)
+	return cleaned
 }
 
 // safeIsSensitive applies the isSensitive callback with panic protection,

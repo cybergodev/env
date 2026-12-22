@@ -126,7 +126,7 @@ func (c *Config) buildComponentFactoryWithFS(fs FileSystem) *ComponentFactory {
 	}
 
 	// Forbidden-key policy: with no customs, hand the validator the shared
-	// prebuilt set (zero allocations — copying the ~100-entry slice and
+	// prebuilt set (zero allocations — copying the blocklist slice and
 	// rebuilding its map cost several KB on every construction, which the
 	// one-shot parse APIs pay per call). Customs build a combined list and a
 	// fresh set; the shared one is never written.
@@ -167,7 +167,11 @@ func (c *Config) buildComponentFactoryWithFS(fs FileSystem) *ComponentFactory {
 	// SEC-003: customs are wrapped for panic containment (see recovering.go);
 	// the built-in *internal.Auditor already contains handler panics itself.
 	if c.CustomAuditor != nil {
-		factory.auditor = newRecoveringAuditLogger(c.CustomAuditor)
+		// SEC-003 wrap + the construction-time AuditEnabled gate: without the
+		// gate, the loader's ungated LogError calls (path/key/value validation
+		// failures) reached a disabled custom auditor while success events were
+		// suppressed by the loader's own checks — the two channels disagreed.
+		factory.auditor = newRecoveringAuditLogger(c.CustomAuditor, c.AuditEnabled)
 	} else {
 		auditor := internal.NewAuditor(handler, IsSensitiveKey, MaskValue, c.AuditEnabled)
 		// GEN-001 fail-closed auditing: arm the sticky failure latch so the
@@ -190,6 +194,10 @@ func (c *Config) buildComponentFactoryWithFS(fs FileSystem) *ComponentFactory {
 			// values are checked at parse time, but multi-reference
 			// expansion can otherwise amplify far past it (GEN-001).
 			MaxValueLength: c.MaxValueLength,
+			// Bound the TOTAL keys of one expansion pass (including ':='
+			// write-backs) to the configured variable ceiling, so MaxVariables
+			// holds on the expanded result and not only on the source keys.
+			MaxVariables: c.MaxVariables,
 		})
 	}
 

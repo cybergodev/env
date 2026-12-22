@@ -96,9 +96,13 @@ func (v *PathValidator) ValidateStatic(filename string) error {
 	// log verbatim and lets a crafted name inject forged log records
 	// (CWE-117). Tab is allowed (a legal filename character); everything else
 	// below 0x20 is rejected here so no caller can route one into a log line.
+	// DEL (0x7F) joins the reject set for parity with the value validator
+	// (badCharTable): a byte the value side treats as invalid has no
+	// legitimate role in a config filename either. Cross-reference only —
+	// this check stays a plain byte loop (hot path, per file access).
 	for i := 0; i < len(filename); i++ {
 		c := filename[i]
-		if c < 0x20 && c != '\t' {
+		if (c < 0x20 && c != '\t') || c == 0x7F {
 			return &SecurityError{
 				Action: "file_access",
 				Reason: "control character in path not allowed",
@@ -213,21 +217,40 @@ var (
 // on component slices); ToUpper never maps a non-ASCII byte to one of these
 // letters, so a fold mismatch here implies a mismatch there too.
 func (v *PathValidator) checkReservedDeviceNames(filename string) error {
-	for len(filename) > 0 {
-		comp := filename
-		if idx := indexByte2(filename, '/', '\\'); idx >= 0 {
-			comp = filename[:idx]
-			filename = filename[idx+1:]
-		} else {
-			filename = ""
+	var firstErr error
+	forEachPathComponent(filename, func(comp string) bool {
+		if len(comp) < 3 {
+			return true
 		}
-		if len(comp) >= 3 {
-			if err := checkReservedComponent(comp); err != nil {
-				return err
-			}
+		if err := checkReservedComponent(comp); err != nil {
+			firstErr = err
+			return false
+		}
+		return true
+	})
+	return firstErr
+}
+
+// forEachPathComponent walks path's components, split on both separators
+// ('/' and '\\'), calling fn per component until it returns false. The
+// single walk implementation keeps the three per-component security checks
+// (reserved device names, embedded colons, "..") from drifting apart — the
+// prior audit found three byte-identical loops already carrying divergent
+// input conventions (raw filename vs cleaned path), which is how such
+// copies drift.
+func forEachPathComponent(path string, fn func(comp string) bool) {
+	for len(path) > 0 {
+		comp := path
+		if idx := indexByte2(path, '/', '\\'); idx >= 0 {
+			comp = path[:idx]
+			path = path[idx+1:]
+		} else {
+			path = ""
+		}
+		if !fn(comp) {
+			return
 		}
 	}
-	return nil
 }
 
 // indexByte2 returns the index of the first occurrence of a or b in s, or -1.
@@ -268,15 +291,30 @@ func checkReservedComponent(comp string) error {
 			}
 		}
 
-		// COM and LPT ports (COM1-COM9, LPT1-LPT9): 4-character bases.
-		// Digits are case-invariant, so base[3] compares directly.
+		// COM and LPT ports (COM0-COM9, LPT0-LPT9): 4-byte bases. Digits
+		// are case-invariant, so base[3] compares directly. COM0/LPT0 are
+		// reserved on current Windows ("Naming a file"), alongside the
+		// superscript spellings checked below.
 		if len(base) == 4 &&
 			(EqualFoldASCII(base[:3], "COM") || EqualFoldASCII(base[:3], "LPT")) {
-			if c := base[3]; c >= '1' && c <= '9' {
+			if c := base[3]; c >= '0' && c <= '9' {
 				return &SecurityError{
 					Action: "file_access",
 					Reason: "reserved device name",
 				}
+			}
+		}
+
+		// COM¹/²/³, LPT¹/²/³ — the superscript-digit spellings current
+		// Windows also resolves to devices. The digits are U+00B9/U+00B2/
+		// U+00B3, two UTF-8 bytes each (0xC2 0xB9/B2/B3); the byte compare
+		// needs no folding, superscripts have no case variants.
+		if len(base) == 5 &&
+			(EqualFoldASCII(base[:3], "COM") || EqualFoldASCII(base[:3], "LPT")) &&
+			base[3] == 0xC2 && (base[4] == 0xB9 || base[4] == 0xB2 || base[4] == 0xB3) {
+			return &SecurityError{
+				Action: "file_access",
+				Reason: "reserved device name",
 			}
 		}
 	}
@@ -347,19 +385,15 @@ func (v *PathValidator) validateResolvedPath(resolved string) error {
 // colon (components split on both separators, mirroring the
 // checkReservedDeviceNames walk).
 func hasComponentColon(path string) bool {
-	for len(path) > 0 {
-		comp := path
-		if idx := indexByte2(path, '/', '\\'); idx >= 0 {
-			comp = path[:idx]
-			path = path[idx+1:]
-		} else {
-			path = ""
-		}
+	found := false
+	forEachPathComponent(path, func(comp string) bool {
 		if strings.IndexByte(comp, ':') >= 0 {
-			return true
+			found = true
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return found
 }
 
 // hasDotDotComponent reports whether any single component of path is exactly
@@ -369,19 +403,15 @@ func hasComponentColon(path string) bool {
 // already been resolved away, and interior DOTS inside a name ("a..b") are
 // not components and never were traversal.
 func hasDotDotComponent(path string) bool {
-	for len(path) > 0 {
-		comp := path
-		if idx := indexByte2(path, '/', '\\'); idx >= 0 {
-			comp = path[:idx]
-			path = path[idx+1:]
-		} else {
-			path = ""
-		}
+	found := false
+	forEachPathComponent(path, func(comp string) bool {
 		if comp == ".." {
-			return true
+			found = true
+			return false
 		}
-	}
-	return false
+		return true
+	})
+	return found
 }
 
 // DefaultPathValidator is the default path validator instance.

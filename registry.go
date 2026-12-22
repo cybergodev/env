@@ -132,6 +132,16 @@ func (r *parserRegistry) registerBuiltin(format FileFormat, factory ParserFactor
 // RegisterParser/ForceRegisterParser call flips hasCustom and construction
 // takes the general path from then on.
 //
+// Init-time contract: the hasCustom load and the snapshot are not atomic
+// together, so a New running CONCURRENTLY with the very first
+// RegisterParser call can observe either ordering — take the fast path and
+// miss the just-registered parser (that format silently falls back to its
+// built-in), or see it. Register custom parsers during program
+// initialization, before concurrent Loader construction (the same contract
+// DefaultFileSystem and DefaultPathValidator document). Direction of the
+// miss is safe: a missed custom parser degrades to built-in behavior, it
+// can never install an unregistered one.
+//
 // The general path snapshots the registry under the read lock, but the
 // factory callbacks are invoked only AFTER releasing it. ParserFactory is
 // user-supplied code: calling it while holding globalParserRegistry.mu.RLock

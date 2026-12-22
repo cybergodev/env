@@ -76,29 +76,26 @@ type auditorInterfaceWrapper struct {
 // Compile-time check that auditorInterfaceWrapper implements FullAuditLogger.
 var _ FullAuditLogger = (*auditorInterfaceWrapper)(nil)
 
-func (w *auditorInterfaceWrapper) Log(action AuditAction, key, reason string, success bool) error {
-	prefix := "[error] "
+// statusPrefix renders the outcome marker the minimal-auditor adapter
+// prepends to every synthesized record.
+func statusPrefix(success bool) string {
 	if success {
-		prefix = "[ok] "
+		return "[ok] "
 	}
-	return w.AuditLogger.LogError(action, key, prefix+reason)
+	return "[error] "
+}
+
+func (w *auditorInterfaceWrapper) Log(action AuditAction, key, reason string, success bool) error {
+	return w.AuditLogger.LogError(action, key, statusPrefix(success)+reason)
 }
 
 func (w *auditorInterfaceWrapper) LogWithFile(action AuditAction, key, file, reason string, success bool) error {
-	prefix := "[error] "
-	if success {
-		prefix = "[ok] "
-	}
-	return w.AuditLogger.LogError(action, key, prefix+reason+" (file: "+file+")")
+	return w.AuditLogger.LogError(action, key, statusPrefix(success)+reason+" (file: "+file+")")
 }
 
 func (w *auditorInterfaceWrapper) LogWithDuration(action AuditAction, key, reason string, success bool, duration time.Duration) error {
 	// Duration formatting requires fmt.Sprintf, but we minimize other allocations
-	prefix := "[error] "
-	if success {
-		prefix = "[ok] "
-	}
-	return w.AuditLogger.LogError(action, key, fmt.Sprintf("%s%s (duration: %v)", prefix, reason, duration))
+	return w.AuditLogger.LogError(action, key, fmt.Sprintf("%s%s (duration: %v)", statusPrefix(success), reason, duration))
 }
 
 func (w *auditorInterfaceWrapper) Close() error {

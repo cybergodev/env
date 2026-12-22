@@ -8,62 +8,81 @@ import (
 	"testing"
 )
 
-func TestSecureReaderBasic(t *testing.T) {
-	content := "line1\nline2\nline3\n"
-	reader := NewSecureReader(strings.NewReader(content), 1024, 1024)
-
-	buf := make([]byte, len(content))
-	n, err := io.ReadFull(reader, buf)
-	if err != nil && err != io.ErrUnexpectedEOF {
-		t.Errorf("ReadFull() error = %v", err)
+// TestSecureReaderFullRead covers successful full-content reads: a single
+// Read into a right-sized buffer and chunked small-buffer reads must both
+// reassemble the content exactly.
+func TestSecureReaderFullRead(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		bufSize int
+	}{
+		{"single read into exact-size buffer", "line1\nline2\nline3\n", 18},
+		{"chunked small-buffer reads", "short line\n", 5},
 	}
-	if n != len(content) {
-		t.Errorf("ReadFull() read %d bytes, want %d", n, len(content))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := NewSecureReader(strings.NewReader(tt.content), 1024, 1024)
+
+			var result bytes.Buffer
+			buf := make([]byte, tt.bufSize)
+			for {
+				n, err := reader.Read(buf)
+				if n > 0 {
+					result.Write(buf[:n])
+				}
+				if err == io.EOF {
+					break
+				}
+				if err != nil && err != io.ErrUnexpectedEOF {
+					t.Fatalf("Read() error = %v", err)
+				}
+			}
+			if result.String() != tt.content {
+				t.Errorf("read %q, want %q", result.String(), tt.content)
+			}
+		})
 	}
 }
 
-func TestSecureReaderSizeLimit(t *testing.T) {
-	content := strings.Repeat("a", 1000)
-	reader := NewSecureReader(strings.NewReader(content), 100, 1024)
-
-	buf := make([]byte, 1000)
-	n, err := reader.Read(buf)
-
-	if err != ErrFileTooLarge {
-		t.Errorf("expected ErrFileTooLarge, got %v", err)
-	}
-	if n > 100 {
-		t.Errorf("read %d bytes, should not exceed limit of 100", n)
-	}
-}
-
-func TestSecureReaderLineLengthLimit(t *testing.T) {
-	t.Run("line with trailing newline", func(t *testing.T) {
-		// Line with more than 10 characters
-		content := "this_line_is_too_long_for_limit\n"
-		reader := NewSecureReader(strings.NewReader(content), 1024, 10)
-
-		buf := make([]byte, len(content))
-		_, err := reader.Read(buf)
-
-		if err != ErrLineTooLong {
-			t.Errorf("expected ErrLineTooLong, got %v", err)
-		}
-	})
-
-	t.Run("final segment without trailing newline", func(t *testing.T) {
+// TestSecureReaderLineLimits merges the line-length contracts into one table:
+// over-limit rejection with and without a trailing newline, at-limit passes
+// (newline resets the counter), CR counting toward the line length, and the
+// maxLineLen==0 no-limit contract.
+func TestSecureReaderLineLimits(t *testing.T) {
+	tests := []struct {
+		name       string
+		content    string
+		maxLineLen int
+		wantErr    error
+		wantN      int // checked when wantErr == nil
+	}{
+		{"over-limit line with trailing newline", "this_line_is_too_long_for_limit\n", 10, ErrLineTooLong, 0},
 		// Boundary: the over-long segment is the last chunk and carries no
 		// newline, so the tail-segment check must fire.
-		content := "this_line_is_too_long"
-		reader := NewSecureReader(strings.NewReader(content), 1024, 10)
+		{"over-limit final segment without newline", "this_line_is_too_long", 10, ErrLineTooLong, 0},
+		{"at-limit lines pass (newline resets counter)", "0123456789\n0123456789\n", 10, nil, 22},
+		// CR is the 10th byte before \n, still within the limit.
+		{"CR within limit passes", "012345678\r\n", 10, nil, 11},
+		// 10 visible chars + CR = 11 bytes before \n; only '\n' resets the counter.
+		{"CR pushes past visible limit", "0123456789\r\n", 10, ErrLineTooLong, 0},
+		{"bare CR is not a terminator", "01234\r56789\n", 10, ErrLineTooLong, 0},
+		{"maxLineLen 0 disables the limit", strings.Repeat("a", 4096), 0, nil, 4096},
+		{"same content under limit 64 rejected", strings.Repeat("a", 4096), 64, ErrLineTooLong, 0},
+	}
 
-		buf := make([]byte, len(content))
-		_, err := reader.Read(buf)
-
-		if err != ErrLineTooLong {
-			t.Errorf("expected ErrLineTooLong, got %v", err)
-		}
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := NewSecureReader(strings.NewReader(tt.content), 8192, tt.maxLineLen)
+			n, err := reader.Read(make([]byte, len(tt.content)))
+			if err != tt.wantErr {
+				t.Errorf("Read() error = %v, want %v", err, tt.wantErr)
+			}
+			if tt.wantErr == nil && n != tt.wantN {
+				t.Errorf("Read() n = %d, want %d", n, tt.wantN)
+			}
+		})
+	}
 }
 
 // TestSecureReaderExactSizeEOF verifies that a stream ending exactly at the
@@ -114,8 +133,10 @@ func TestSecureReaderMultipleReads(t *testing.T) {
 	}
 }
 
+// TestSecureReaderHardLimits verifies the hard caps: requested values above
+// the maximums are clamped, and the clamp is the limit actually enforced —
+// a 65 KiB line under a 100 KiB request (clamped to 64 KiB) must be rejected.
 func TestSecureReaderHardLimits(t *testing.T) {
-	// Test that hard limits are enforced even with larger config
 	reader := NewSecureReader(nil, 200*1024*1024, 100*1024) // Exceeds hard limits
 
 	// Hard limits should cap the values
@@ -128,22 +149,12 @@ func TestSecureReaderHardLimits(t *testing.T) {
 	if reader.maxLineLen > expectedMaxLine {
 		t.Errorf("maxLineLen %d exceeds hard limit %d", reader.maxLineLen, expectedMaxLine)
 	}
-}
 
-func TestSecureReaderResetLineOnNewline(t *testing.T) {
-	// Content with lines exactly at limit
-	content := "0123456789\n0123456789\n"
-	reader := NewSecureReader(strings.NewReader(content), 1024, 10)
-
-	buf := make([]byte, len(content))
-	n, err := reader.Read(buf)
-
-	// Should succeed because newline resets the counter
-	if err == ErrLineTooLong {
-		t.Error("line length should be reset by newline")
-	}
-	if n != len(content) {
-		t.Errorf("read %d bytes, want %d", n, len(content))
+	// Behavioral: the clamped line limit is the one in force.
+	content := strings.Repeat("a", 65*1024) // one long line, over the 64 KiB clamp
+	clamped := NewSecureReader(strings.NewReader(content), 200*1024*1024, 100*1024)
+	if _, err := clamped.Read(make([]byte, len(content))); err != ErrLineTooLong {
+		t.Errorf("Read with clamped limits error = %v, want ErrLineTooLong", err)
 	}
 }
 
@@ -152,15 +163,19 @@ func TestSecureReaderErrorPersisted(t *testing.T) {
 		content := strings.Repeat("a", 200)
 		reader := NewSecureReader(strings.NewReader(content), 100, 1024)
 
+		// First read triggers the error; delivery must not exceed the limit.
 		buf := make([]byte, 100)
-		// First read should trigger error
-		_, _ = reader.Read(buf) // state-shaping; the assertion below covers the persisted error
+		n, err := reader.Read(buf)
+		if err != ErrFileTooLarge {
+			t.Fatalf("first Read error = %v, want ErrFileTooLarge", err)
+		}
+		if n > 100 {
+			t.Errorf("first Read n = %d, should not exceed limit of 100", n)
+		}
 
 		// Second read should return same error
 		buf2 := make([]byte, 100)
-		_, err := reader.Read(buf2)
-
-		if err != ErrFileTooLarge {
+		if _, err := reader.Read(buf2); err != ErrFileTooLarge {
 			t.Errorf("expected persistent error ErrFileTooLarge, got %v", err)
 		}
 	})
@@ -244,28 +259,6 @@ func TestSecureReader_BytesDelivered(t *testing.T) {
 	}
 }
 
-// TestSecureReader_ZeroLineLimit pins the maxLineLen==0 contract ("no line
-// limit", see the Read comment in secure.go): a single very long line passes
-// untouched, while the same input under a small limit is rejected.
-func TestSecureReader_ZeroLineLimit(t *testing.T) {
-	content := strings.Repeat("a", 4096) // one long line, no newline
-	buf := make([]byte, len(content))
-
-	unlimited := NewSecureReader(strings.NewReader(content), 8192, 0)
-	n, err := unlimited.Read(buf)
-	if err != nil {
-		t.Errorf("Read with maxLineLen 0 error = %v, want nil (no line limit)", err)
-	}
-	if n != len(content) {
-		t.Errorf("Read with maxLineLen 0 = %d bytes, want %d", n, len(content))
-	}
-
-	limited := NewSecureReader(strings.NewReader(content), 8192, 64)
-	if _, err := limited.Read(buf); err != ErrLineTooLong {
-		t.Errorf("Read with maxLineLen 64 error = %v, want ErrLineTooLong", err)
-	}
-}
-
 // TestSecureReader_NonPositiveMaxSize pins the behavior for maxSize <= 0: the
 // pre-read guard (totalRead >= maxSize) fires before any underlying I/O, so
 // the very first Read returns ErrFileTooLarge.
@@ -293,41 +286,6 @@ func TestSecureReader_EmptyBuffer(t *testing.T) {
 	if err != nil {
 		t.Errorf("Read(nil) error = %v, want nil", err)
 	}
-}
-
-// TestSecureReader_CRLFLineCounting pins how the line scan treats CR: only
-// '\n' resets the counter (Read scans with bytes.IndexByte for '\n'), so a CR
-// counts toward the current line's length — a CRLF line whose visible
-// characters exactly hit maxLineLen trips the limit, and a bare CR never
-// splits a line.
-func TestSecureReader_CRLFLineCounting(t *testing.T) {
-	t.Run("CRLF within limit passes", func(t *testing.T) {
-		content := "012345678\r\n" // 9 visible chars; CR is the 10th byte before \n
-		reader := NewSecureReader(strings.NewReader(content), 1024, 10)
-		n, err := reader.Read(make([]byte, len(content)))
-		if err != nil {
-			t.Errorf("Read error = %v, want nil", err)
-		}
-		if n != len(content) {
-			t.Errorf("Read n = %d, want %d", n, len(content))
-		}
-	})
-
-	t.Run("CRLF at exact visible limit trips limit", func(t *testing.T) {
-		content := "0123456789\r\n" // 10 visible chars + CR = 11 bytes before \n
-		reader := NewSecureReader(strings.NewReader(content), 1024, 10)
-		if _, err := reader.Read(make([]byte, len(content))); err != ErrLineTooLong {
-			t.Errorf("Read error = %v, want ErrLineTooLong (CR counts toward line length)", err)
-		}
-	})
-
-	t.Run("bare CR is not a terminator", func(t *testing.T) {
-		content := "01234\r56789\n" // two 5-char halves only if CR terminated lines
-		reader := NewSecureReader(strings.NewReader(content), 1024, 10)
-		if _, err := reader.Read(make([]byte, len(content))); err != ErrLineTooLong {
-			t.Errorf("Read error = %v, want ErrLineTooLong (only \\n resets the counter)", err)
-		}
-	})
 }
 
 // ============================================================================

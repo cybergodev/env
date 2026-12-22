@@ -128,39 +128,6 @@ func TestTrimSpace(t *testing.T) {
 	}
 }
 
-// TestSplitAndTrimAt_SkipsBlankSegments pins the blank-segment contract of
-// SplitAndTrimAt (defined in lookup.go): empty and whitespace-only comma
-// segments are skipped rather than consuming an index. It is exercised here
-// alongside its TrimSpace building block per the audit.
-func TestSplitAndTrimAt_SkipsBlankSegments(t *testing.T) {
-	tests := []struct {
-		name      string
-		input     string
-		index     int
-		wantVal   string
-		wantFound bool
-	}{
-		{"whitespace-only segments are skipped", ",  ,a", 0, "a", true},
-		{"index counts only non-blank segments", ",  ,a", 1, "", false},
-		{"all segments blank", " , , ", 0, "", false},
-		{"adjacent commas collapse", "a,,b", 1, "b", true},
-		{"inner segment whitespace trimmed", " x , y ", 1, "y", true},
-		{"negative index finds nothing", "a,b", -1, "", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			gotVal, gotFound := SplitAndTrimAt(tt.input, tt.index)
-			if gotFound != tt.wantFound {
-				t.Errorf("SplitAndTrimAt(%q, %d) found = %v, want %v", tt.input, tt.index, gotFound, tt.wantFound)
-			}
-			if gotVal != tt.wantVal {
-				t.Errorf("SplitAndTrimAt(%q, %d) = %q, want %q", tt.input, tt.index, gotVal, tt.wantVal)
-			}
-		})
-	}
-}
-
 func TestInternKeyBytes_EdgeCases(t *testing.T) {
 	ClearInternCache()
 
@@ -170,7 +137,8 @@ func TestInternKeyBytes_EdgeCases(t *testing.T) {
 		want string
 	}{
 		{"empty string not interned", "", ""},
-		{"simple key", "SIMPLE", "SIMPLE"},
+		// The simple-key row is covered by TestInternKeyBytes_SwappedSuffixKeys'
+		// content-verify loop; the underscore shape stays here.
 		{"key with underscores", "MY_KEY_NAME", "MY_KEY_NAME"},
 	}
 
@@ -421,5 +389,23 @@ func TestStoreInterned_EvictsWhenFull(t *testing.T) {
 		if got := InternKeyBytes([]byte(k)); got != k {
 			t.Errorf("InternKeyBytes(%q) after eviction = %q, want %q", k, got, k)
 		}
+	}
+}
+
+// TestValidateDefaultKeyScanGuards pins the default key scanner's boundary
+// returns directly: empty keys are invalid-but-ASCII, and a non-ASCII byte
+// anywhere flips hasNonASCII so callers can pick the precise error rule.
+func TestValidateDefaultKeyScanGuards(t *testing.T) {
+	valid, nonASCII := validateDefaultKeyScan("")
+	if valid || nonASCII {
+		t.Errorf("validateDefaultKeyScan(\"\") = (%v, %v), want (false, false)", valid, nonASCII)
+	}
+	valid, nonASCII = validateDefaultKeyScan("KEY_1")
+	if !valid || nonASCII {
+		t.Errorf("validateDefaultKeyScan(\"KEY_1\") = (%v, %v), want (true, false)", valid, nonASCII)
+	}
+	valid, nonASCII = validateDefaultKeyScan("KÉY")
+	if valid || !nonASCII {
+		t.Errorf("validateDefaultKeyScan(\"KÉY\") = (%v, %v), want (false, true)", valid, nonASCII)
 	}
 }

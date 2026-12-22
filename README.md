@@ -466,9 +466,9 @@ jsonString, _ := env.Marshal(data, env.FormatJSON)      // JSON
 yamlString, _ := env.Marshal(data, env.FormatYAML)      // YAML
 
 // Parse string to Map
-m, _ := env.UnmarshalMap("PORT=8080\nDEBUG=true")           // .env format
-m, _ := env.UnmarshalMap(`{"port": 8080}`, env.FormatJSON)  // JSON
-m, _ := env.UnmarshalMap(yamlString, env.FormatAuto)        // Auto-detect
+envMap, _ := env.UnmarshalMap("PORT=8080\nDEBUG=true")              // .env format
+jsonMap, _ := env.UnmarshalMap(`{"port": 8080}`, env.FormatJSON)    // JSON
+autoMap, _ := env.UnmarshalMap(yamlString, env.FormatAuto)          // Auto-detect
 
 // Struct <-> Map conversion
 m, _ := env.MarshalStruct(&config)          // Struct to map
@@ -480,7 +480,7 @@ env.UnmarshalStruct("PORT=8080\nDEBUG=true", &config, env.FormatEnv)
 // Multi-document YAML stream: one flattened map per document
 // ('---'-separated; '...' ends a document; empty documents are skipped)
 docs, _ := env.UnmarshalYAMLDocuments("a: 1\n---\nb: 2\n")
-docs, _ := env.UnmarshalYAMLDocumentsWithConfig(cfg, yamlStream)
+docsCfg, _ := env.UnmarshalYAMLDocumentsWithConfig(cfg, yamlStream)
 
 // Multi-document streams, one document per call
 dec, _ := env.NewYAMLDecoder(r)   // Decode / DecodeInto, io.EOF at the end
@@ -620,7 +620,8 @@ defer secret.Release()
 ## 📝 Audit Logging
 
 ```go
-auditFile, err := os.Create("audit.log")
+// 0600: the audit log holds operational metadata — keep it owner-only
+auditFile, err := os.OpenFile("audit.log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 if err != nil {
     log.Fatal(err)
 }
@@ -640,8 +641,11 @@ defer loader.Close()
 if err := loader.LoadFiles("app.env"); err != nil {
     log.Fatal(err)
 }
-// Output: {"timestamp":"...","action":"parse","reason":"parsed: app.env","success":true,"duration_ns":150000}
-//         {"timestamp":"...","action":"set","key":"[MASKED]","reason":"loaded","success":true,"masked":true}
+// Output (one JSON line per event):
+// {"timestamp":"...","action":"parse","reason":"parsed: app.env","success":true}
+// {"timestamp":"...","action":"set","key":"[MASKED]","reason":"loaded","success":true,"masked":true}
+// {"timestamp":"...","action":"file_access","reason":"file loaded: app.env","success":true,"duration_ns":8630600}
+// {"timestamp":"...","action":"load","reason":"loaded files","success":true,"duration_ns":8630600}
 //
 // Sensitive keys (e.g. API_KEY) are masked as [MASKED] in audit output.
 ```
@@ -716,20 +720,23 @@ env.DetectFormat("config.yaml")  // FormatYAML (String() → "yaml")
 Automatically detected (case-insensitive):
 
 ```
-password, secret, token, credential, passphrase,
-api_key, apikey, access_key, secret_key, private_key,
-private, auth, session, cookie,
-encryption_key, signing_key, connection_string,
-database_url, db_password, ssn, credit_card,
-mnemonic, seed, recovery, wallet, service_account,
-authorization
+password, passwd, pass, passcode, secret, token, auth, credential, passphrase,
+session, cookie, api_key, apikey, access_key, secret_key, private_key,
+private, encryption_key, signing_key, cert, salt, nonce,
+ssn, credit_card, card_number, cvv, pan,
+mnemonic, seed, recovery, wallet,
+connection_string, database_url, db_password, dsn,
+pwd, username, aws_secret, azure_key, gcp_key,
+service_account, authorization
 ```
 
-> **Note:** This is a representative subset. The full list contains 51 patterns.
-> Matching is case-insensitive; most patterns match as substrings (a key like
-> `MY_API_KEY` matches because it contains `API_KEY`), while four short tokens
-> (`AUTH`, `PAN`, `PWD`, `USERNAME`) match only at identifier boundaries, so
-> keys like `AUTHOR` or `EXPAND` are not flagged.
+> **Note:** This is a representative subset. The full list contains 58 patterns
+> (see [docs/SECURITY.md](docs/SECURITY.md)). Matching is case-insensitive;
+> most patterns match as substrings (a key like `MY_API_KEY` matches because it
+> contains `API_KEY`), while five short tokens (`AUTH`, `PAN`, `PWD`, `PASS`,
+> `USERNAME`) match only at identifier boundaries — so `AUTHOR`, `COMPASS` and
+> `BYPASS` are not flagged, while `DB_AUTH`, `MYSQL_PWD` and digit-suffixed
+> spellings like `PASS1` still are.
 
 ---
 
@@ -772,7 +779,7 @@ cfg.AllowedKeys    = []string{"PORT", "DEBUG"}  // Empty = allow all
 cfg.ForbiddenKeys  = []string{"PATH"}           // Block dangerous keys
 cfg.ValidateValues = true
 cfg.ValidateUTF8   = true
-cfg.KeyPattern     = nil                  // nil = built-in fast key check
+cfg.KeyPattern     = nil                  // nil = built-in fast key check; when set, must be anchored (^...$) and applies to every format
 
 // === Security Limits (LimitsConfig) ===
 cfg.MaxFileSize       = 8 << 20   // 8 MB
@@ -840,14 +847,16 @@ cfg.AuditHandler = env.NewJSONAuditHandler(os.Stdout) // demo only; prefer a fil
 | MaxVariables | 1,000 | 10,000 |
 | MaxExpansionDepth | 5 | 20 |
 | JSONMaxDepth / YAMLMaxDepth | 16 | 100 |
+| YAML tokens / JSON nodes (parse aggregate) | — | 200,000 |
 
 > **Line-length scope:** `MaxLineLength` applies to ALL formats, including JSON
 > and YAML. A minified (single-line) JSON document is one line for this purpose
 > and must fit within the limit — its hard cap is 64 KB, so a larger minified
 > document cannot be loaded by raising the config alone; pretty-print it instead.
-> The `.env` parser enforces `MaxVariables` mid-parse; JSON/YAML check the
-> flattened key count after parsing (memory during parsing is bounded by the
-> YAML token / JSON node caps instead).
+> The `.env` parser enforces `MaxVariables` mid-parse and again on the EXPANDED
+> key count, so `${VAR:=default}` write-backs are counted too; JSON/YAML check
+> the flattened key count after parsing (memory during parsing is bounded by
+> the YAML token / JSON node caps instead).
 
 ---
 
@@ -1080,14 +1089,14 @@ go run ./examples/01_quickstart
 | Example | Description |
 |:--------|:------------|
 | [01_quickstart](examples/01_quickstart/) | Global mode basics: `Load`, typed accessors, `Lookup`, `Set` |
-| [02_loader_config](examples/02_loader_config/) | Instance mode, config presets, prefix filter, required keys, lifecycle |
+| [02_loader_config](examples/02_loader_config/) | Instance mode, config presets, prefix filter, required keys, lifecycle, JSON/YAML value options |
 | [03_type_access](examples/03_type_access/) | All typed getters: string, int, bool, duration, float, uint, slice (global + instance) |
 | [04_struct_mapping](examples/04_struct_mapping/) | Struct unmarshal/marshal with `env` tags, nested structs, defaults |
 | [05_secure_values](examples/05_secure_values/) | `SecureValue` lifecycle, `Close` vs `Release`, masked JSON, memory locking |
 | [06_audit_logging](examples/06_audit_logging/) | JSON, Channel, and Log audit handlers; `AuditEvent` fields |
 | [07_marshal_unmarshal](examples/07_marshal_unmarshal/) | Format conversion: map ↔ string, struct ↔ map, multi-format output, duplicate-key policy |
 | [08_utilities](examples/08_utilities/) | Introspection (`Keys`/`All`/`Len`), masking, format detection |
-| [09_error_handling](examples/09_error_handling/) | Sentinel errors (`errors.Is`), typed errors (`errors.As`), key policy, expansion errors |
+| [09_error_handling](examples/09_error_handling/) | Sentinel errors (`errors.Is`), typed errors (`errors.AsType`), key policy, expansion errors (cycle + depth limit) |
 | [10_concurrency](examples/10_concurrency/) | Concurrent reads, writes, and mixed access |
 | [11_advanced](examples/11_advanced/) | Variable expansion (incl. file-only scope), multiple file override, prefix filter, global loader control |
 | [12_extensibility](examples/12_extensibility/) | Custom parser registration (`RegisterParser`), interface-based consumption (`EnvGetter`), custom components |

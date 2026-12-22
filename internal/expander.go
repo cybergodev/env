@@ -117,6 +117,12 @@ type ExpanderConfig struct {
 	// <=0 means DefaultMaxValueLength; values above HardMaxValueLength are
 	// clamped to it.
 	MaxValueLength int
+	// MaxVariables bounds the TOTAL keys one ExpandAllInMap pass may produce
+	// (parsed keys plus ':=' write-backs), mirroring the caller's configured
+	// variable ceiling. Without it the ceiling was HardMaxVariables regardless
+	// of the caller's own (stricter) limit, silently bypassing MaxVariables.
+	// <=0 means HardMaxVariables.
+	MaxVariables int
 }
 
 // Expander handles variable expansion with security limits.
@@ -127,6 +133,9 @@ type Expander struct {
 	keyPattern      *regexp.Regexp
 	useDefaultCheck bool // If true, use isValidDefaultKey instead of regex
 	maxValueLen     int  // Bound on one expanded value; always >0 via NewExpander
+	// maxAssignBase is the total-key ceiling (parsed keys + ':=' write-backs)
+	// backing the per-batch assignment budget; always >0 via NewExpander.
+	maxAssignBase int
 	// literal names keys whose values came from single-quoted .env source
 	// and must be inserted verbatim wherever they are referenced (bash '...'
 	// semantics). Nil on standalone expanders — no keys are literal.
@@ -135,6 +144,11 @@ type Expander struct {
 	// per-batch expander built by ExpandAllInMap; a standalone Expander has
 	// nowhere to store an assignment, so ':=' degrades to ':-' there.
 	assignments map[string]string
+	// assignBudget is the ':=' write-back ceiling enforced in flight by
+	// recordAssign (the total-key ceiling minus the batch's own key count).
+	// Only meaningful together with a non-nil assignments map; zero on
+	// standalone expanders, which never record.
+	assignBudget int
 }
 
 // NewExpander creates a new Expander with the specified configuration.
@@ -155,6 +169,14 @@ func NewExpander(cfg ExpanderConfig) *Expander {
 		maxValueLen = HardMaxValueLength
 	}
 
+	maxAssignBase := cfg.MaxVariables
+	if maxAssignBase <= 0 {
+		maxAssignBase = HardMaxVariables
+	}
+	if maxAssignBase > HardMaxVariables {
+		maxAssignBase = HardMaxVariables
+	}
+
 	lookup := cfg.Lookup
 	if lookup == nil {
 		lookup = func(key string) (string, bool) {
@@ -163,9 +185,6 @@ func NewExpander(cfg ExpanderConfig) *Expander {
 	}
 
 	mode := cfg.Mode
-	if mode == Mode(0) {
-		mode = ModeEnv // redundant safety: zero value is already ModeEnv
-	}
 
 	// Use default check (isValidDefaultKey) if no custom pattern provided
 	keyPattern := cfg.KeyPattern
@@ -178,6 +197,7 @@ func NewExpander(cfg ExpanderConfig) *Expander {
 		keyPattern:      keyPattern,
 		useDefaultCheck: useDefaultCheck,
 		maxValueLen:     maxValueLen,
+		maxAssignBase:   maxAssignBase,
 	}
 }
 
@@ -200,13 +220,9 @@ func (e *Expander) Expand(s string) (string, error) {
 		return s, nil
 	}
 
-	// SECURITY: All subsequent s[0] and s[1] accesses are safe because:
-	// - len(s) == 1 check above ensures len(s) >= 2 at this point
-	// - This explicit assertion documents the invariant
-	// Fast path: handle escaped dollar sign ($$) at the start
-	// This is a common case that needs special handling before expandSingleVar
-	//
-	// SECURITY INVARIANT: len(s) >= 2 guaranteed by the len(s) == 1 check above
+	// Fast path: handle escaped dollar sign ($$) at the start — a common case
+	// that needs special handling before expandSingleVar.
+	// SECURITY: len(s) >= 2 here, guaranteed by the len(s) == 1 check above.
 	if s[0] == '$' && s[1] == '$' {
 		if len(s) == 2 {
 			return "$", nil
@@ -347,19 +363,23 @@ func (e *Expander) expandSingleSimpleVar(s string) (string, error) {
 			return "", nil
 		}
 		// Unset variable with a literal suffix — the general path keeps the
-		// suffix ("$FOO bar" -> " bar" when FOO is unset).
-		return e.expandFull(s)
+		// suffix ("$FOO bar" -> " bar" when FOO is unset). The suffix is
+		// provably '$'-free (Expand's single-reference guard), so the general
+		// path emits exactly s[end:] through the builder; return it with the
+		// same bound that path applies.
+		return e.boundValue(s[end:])
 	}
 
 	// Literal (single-quoted) source: insert verbatim. The whole-string case
 	// returns directly; with a suffix the general path resolves the reference
 	// through expandSimpleVariable's literal check and keeps expanding only
-	// the suffix.
+	// the suffix — which is '$'-free (same guard), so plain concatenation is
+	// exactly its output.
 	if _, literal := e.literal[key]; literal {
 		if end == len(s) {
 			return value, nil
 		}
-		return e.expandFull(s)
+		return e.boundValue(value + s[end:])
 	}
 
 	// Fast path: if the value is a leaf (no $), no recursion needed.
@@ -370,10 +390,11 @@ func (e *Expander) expandSingleSimpleVar(s string) (string, error) {
 		if end == len(s) {
 			return e.boundValue(value)
 		}
-		// Otherwise fall back to full expansion
-		visited := getVisitedMap()
-		defer putVisitedMap(visited)
-		return e.expandWithDepth(s, 0, visited)
+		// Leaf value with a literal suffix ('${BASE}/v1' — the dominant
+		// config shape): the suffix is '$'-free (Expand's single-reference
+		// guard), so plain concatenation reproduces the general path's
+		// builder output without the visited map or builder round-trip.
+		return e.boundValue(value + s[end:])
 	}
 
 	// Value has $ references — need full expansion with cycle detection.
@@ -438,25 +459,37 @@ func (e *Expander) expandSingleBracedVar(s string) (string, error) {
 	}
 	if r.ok && r.literal {
 		// Literal (single-quoted) source: verbatim when the reference spans
-		// the whole string; otherwise the general path inserts it verbatim.
+		// the whole string. With a suffix the general path inserts the value
+		// verbatim and appends the suffix unchanged ('${BASE}/v1' shape) —
+		// the suffix is '$'-free (Expand's single-reference guard), so plain
+		// concatenation is its exact output.
 		if end+1 == len(s) {
 			return r.value, nil
 		}
-		return e.expandFull(s)
+		return e.boundValue(r.value + s[end+1:])
 	}
 	if !r.ok {
-		// Unset without default: empty result, keep any literal suffix.
+		// Unset without default: empty result, keep any literal suffix. The
+		// general path emits exactly the suffix through the builder.
 		if end+1 == len(s) {
 			return "", nil
 		}
-		return e.expandFull(s)
+		return e.boundValue(s[end+1:])
 	}
-	// Leaf value (no $) and entire string consumed (bounded — see boundValue)
-	if end+1 == len(s) && strings.IndexByte(r.value, '$') == -1 {
+	// Leaf value (no $): concatenation covers both the whole-string and the
+	// literal-suffix case — the general path writes r.value then the
+	// '$'-free suffix through the builder, recording the ':=' assignment
+	// first either way (bounded — see boundValue).
+	if strings.IndexByte(r.value, '$') == -1 {
 		if r.assign {
-			e.recordAssign(key, r.value)
+			if err := e.recordAssign(key, r.value); err != nil {
+				return "", err
+			}
 		}
-		return e.boundValue(r.value)
+		if end+1 == len(s) {
+			return e.boundValue(r.value)
+		}
+		return e.boundValue(r.value + s[end+1:])
 	}
 
 	// Need full expansion with cycle detection
@@ -691,7 +724,9 @@ func (e *Expander) expandBracedVariable(s string, depth int, visited map[string]
 	}
 
 	if r.assign {
-		e.recordAssign(key, expanded)
+		if err := e.recordAssign(key, expanded); err != nil {
+			return "", end + 1, err
+		}
 	}
 
 	return expanded, end + 1, nil
@@ -995,6 +1030,16 @@ func (e *Expander) ExpandAllInMap(vars map[string]string, noExpand map[string]st
 	// assignment only exists for a key that was absent from vars AND the
 	// external lookup, so it can never shadow a genuinely set variable.
 	assignments := make(map[string]string)
+	// ':=' assignments materialize as variables in the returned map, so later
+	// pipeline stages (validation, Apply) treat them like any other parsed
+	// variable. The total-key ceiling (parsed keys + write-backs) is enforced
+	// IN FLIGHT via the budget below: a crafted 8 MB document of small
+	// assignment references previously built the full assignments map (≈18×
+	// its input size in transient heap) before the post-expansion check
+	// rejected it (CWE-400). maxAssignBase is the caller's configured
+	// MaxVariables (or the hard ceiling when unset); len(vars) never exceeds
+	// it (both are enforced upstream), so the budget is never negative.
+	assignBudget := e.maxAssignBase - len(vars)
 	lookupCache := getLookupCache()
 	defer putLookupCache(lookupCache)
 	cachedLookup := func(key string) (string, bool) {
@@ -1022,8 +1067,10 @@ func (e *Expander) ExpandAllInMap(vars map[string]string, noExpand map[string]st
 		keyPattern:      e.keyPattern,
 		useDefaultCheck: e.useDefaultCheck,
 		maxValueLen:     e.maxValueLen,
+		maxAssignBase:   e.maxAssignBase,
 		literal:         noExpand,
 		assignments:     assignments,
+		assignBudget:    assignBudget,
 	}
 
 	// Expand in sorted key order. ':=' write-backs become visible to keys
@@ -1040,7 +1087,7 @@ func (e *Expander) ExpandAllInMap(vars map[string]string, noExpand map[string]st
 	// Pre-allocate the result map. ':=' write-backs happen inside the loop
 	// below, so assignments is still empty here — len(vars) is the honest
 	// floor, and the map grows naturally when write-backs add keys (bounded
-	// afterwards by the HardMaxVariables check).
+	// in flight by recordAssign's budget check).
 	result := make(map[string]string, len(vars))
 
 	// Expand all values using the cached expander
@@ -1059,18 +1106,8 @@ func (e *Expander) ExpandAllInMap(vars map[string]string, noExpand map[string]st
 		result[key] = expanded
 	}
 
-	// ':=' assignments materialize as variables in the returned map, so
-	// later pipeline stages (validation, Apply) treat them like any other
-	// parsed variable. Bound them by the hard variable ceiling: the parse
-	// path enforces MaxVariables on the PARSED map, and a crafted document
-	// could otherwise bypass it through many small assignment references
-	// (raw values are length-bounded, but a 1 KB value still holds ~100 of
-	// them).
-	if len(assignments) > HardMaxVariables-len(vars) {
-		return nil, &ExpansionError{
-			Chain: fmt.Sprintf("':=' assignments exceed the hard variable limit (%d)", HardMaxVariables),
-		}
-	}
+	// Every ':=' write-back passed the in-flight budget check (recordAssign),
+	// so assignments fits the hard variable ceiling here.
 	for key, value := range assignments {
 		result[key] = value
 	}
@@ -1087,10 +1124,23 @@ type lookupResult struct {
 // recordAssign stores a ':=' write-back when this expander is bound to a map
 // context (ExpandAllInMap). Standalone expanders have a nil map and ':='
 // degrades to ':-' — there is nowhere to store the assignment.
-func (e *Expander) recordAssign(key, value string) {
+//
+// The returned error enforces the total-key ceiling IN FLIGHT (the caller's
+// MaxVariables, or the hard ceiling when unset): once the assignment budget
+// is exhausted the expansion aborts, instead of letting a crafted document
+// run the whole pass to completion before the (formerly post-loop) check
+// rejected it.
+func (e *Expander) recordAssign(key, value string) error {
 	if e.assignments != nil {
+		if len(e.assignments) >= e.assignBudget {
+			return &ExpansionError{
+				Chain: fmt.Sprintf("':=' assignments exceed the variable limit (%d)", e.maxAssignBase),
+				Kind:  ExpansionAssignmentLimitKind,
+			}
+		}
 		e.assignments[key] = value
 	}
+	return nil
 }
 
 // lookupCachePool pools the per-expansion lookup cache. The cache is only

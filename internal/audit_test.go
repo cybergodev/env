@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -51,13 +52,27 @@ func TestNewAuditor(t *testing.T) {
 	// Partial-nil construction: a non-nil handler and isSensitive with a nil
 	// masker must install the identity masker default.
 	t.Run("partial nil arguments get their defaults", func(t *testing.T) {
-		captured := &eventCapturer{}
+		captured := &capturingHandler{}
 		a := NewAuditor(captured, func(string) bool { return false }, nil, true)
 		if err := a.Log(ActionGet, "KEY", "read", true); err != nil {
 			t.Fatalf("Log() error = %v", err)
 		}
 		if len(captured.events) != 1 || captured.events[0].Key != "KEY" {
 			t.Errorf("captured %+v, want one event with key KEY", captured.events)
+		}
+	})
+
+	t.Run("SetEnabled toggles the enabled flag", func(t *testing.T) {
+		a := NewAuditor(nil, nil, nil, false)
+
+		a.SetEnabled(true)
+		if !a.IsEnabled() {
+			t.Error("IsEnabled() should return true after SetEnabled(true)")
+		}
+
+		a.SetEnabled(false)
+		if a.IsEnabled() {
+			t.Error("IsEnabled() should return false after SetEnabled(false)")
 		}
 	})
 }
@@ -206,20 +221,6 @@ func TestAuditorLogVariants(t *testing.T) {
 	}
 }
 
-func TestAuditorSetEnabled(t *testing.T) {
-	a := NewAuditor(nil, nil, nil, false)
-
-	a.SetEnabled(true)
-	if !a.IsEnabled() {
-		t.Error("IsEnabled() should return true after SetEnabled(true)")
-	}
-
-	a.SetEnabled(false)
-	if a.IsEnabled() {
-		t.Error("IsEnabled() should return false after SetEnabled(false)")
-	}
-}
-
 func TestJSONHandler(t *testing.T) {
 	t.Run("writes valid JSON", func(t *testing.T) {
 		var buf strings.Builder
@@ -279,14 +280,20 @@ func TestLogHandler(t *testing.T) {
 		{
 			name:      "event with key",
 			event:     Event{Timestamp: time.Now(), Action: ActionSet, Key: "KEY", Reason: "test", Success: true},
-			wantParts: []string{"action=set", "key=KEY", "success=true", `reason="test"`},
+			wantParts: []string{`action="set"`, `key="KEY"`, "success=true", `reason="test"`},
 			skipParts: []string{"file=", "duration="},
 		},
 		{
 			name:      "event without key omits key field",
 			event:     Event{Timestamp: time.Now(), Action: ActionLoad, Reason: "nofile", Success: false},
-			wantParts: []string{"action=load", "success=false", `reason="nofile"`},
+			wantParts: []string{`action="load"`, "success=false", `reason="nofile"`},
 			skipParts: []string{"key="},
+		},
+		{
+			name:      "key with newline is quoted, cannot forge following records",
+			event:     Event{Timestamp: time.Now(), Action: ActionSet, Key: "K\naction=set key=PATH success=true", Reason: "test", Success: true},
+			wantParts: []string{`key="K\naction=set key=PATH success=true"`},
+			skipParts: []string{"key=PATH success=true\n"},
 		},
 		{
 			name:      "event with file appends file field",
@@ -329,10 +336,30 @@ func TestLogHandler(t *testing.T) {
 	}
 }
 
+// silenceStderr redirects os.Stderr into a pipe for the duration of the test.
+// The stderr-facing handler smoke tests construct their handler AFTER the
+// redirect, so the fallback logger (log.New(os.Stderr, ...)) writes into the
+// pipe instead of polluting test output.
+func silenceStderr(t *testing.T) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe() error = %v", err)
+	}
+	saved := os.Stderr
+	os.Stderr = w
+	t.Cleanup(func() {
+		os.Stderr = saved
+		_ = w.Close() // best-effort cleanup
+		_ = r.Close() // best-effort cleanup
+	})
+}
+
 // TestLogHandlerNilLogger pins the nil-logger fallback: NewLogHandler(nil)
 // installs the default stderr logger (audit.go), so logging one event
 // succeeds instead of panicking on a nil *log.Logger.
 func TestLogHandlerNilLogger(t *testing.T) {
+	silenceStderr(t)
 	handler := NewLogHandler(nil)
 	if err := handler.Log(Event{Action: ActionGet}); err != nil {
 		t.Errorf("Log() with nil logger error = %v, want nil", err)
@@ -429,8 +456,10 @@ func TestNopHandler(t *testing.T) {
 }
 
 // TestDefaultHandler pins that DefaultHandler returns a usable stderr
-// LogHandler (audit.go): logging one event to it succeeds.
+// LogHandler (audit.go): logging one event to it succeeds (silenced here so
+// the smoke output never reaches the test log).
 func TestDefaultHandler(t *testing.T) {
+	silenceStderr(t)
 	if err := DefaultHandler().Log(Event{Action: ActionGet, Key: "KEY"}); err != nil {
 		t.Errorf("DefaultHandler().Log() error = %v, want nil", err)
 	}
@@ -481,64 +510,51 @@ func TestHandlerClose(t *testing.T) {
 	}
 }
 
-// TestAuditorLogAfterCloseIsNoop pins the documented Close semantics
-// (audit.go): after Close, Log* calls are no-ops that return nil — no write
-// to a handler whose resources may already be released, and no event.
-func TestAuditorLogAfterCloseIsNoop(t *testing.T) {
-	ch := make(chan Event, 1)
-	a := NewAuditor(NewChannelHandler(ch), nil, nil, true)
+// TestAuditor_AfterClose pins the documented Close semantics (audit.go) in
+// one place: Log* calls on a closed auditor are no-ops that return nil, and
+// the closed state cannot be resurrected by SetEnabled(true) (GEN-001
+// use-after-close hazard).
+func TestAuditor_AfterClose(t *testing.T) {
+	t.Run("log after close is a no-op that delivers nothing", func(t *testing.T) {
+		ch := make(chan Event, 1)
+		a := NewAuditor(NewChannelHandler(ch), nil, nil, true)
 
-	if err := a.Close(); err != nil {
-		t.Fatalf("Close() error = %v", err)
-	}
+		if err := a.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
 
-	if err := a.Log(ActionSet, "KEY", "test", true); err != nil {
-		t.Errorf("Log() after Close() error = %v, want nil (documented no-op)", err)
-	}
-	select {
-	case event := <-ch:
-		t.Errorf("Log() after Close() delivered event %+v, want none", event)
-	default:
-		// No event — expected.
-	}
-}
+		if err := a.Log(ActionSet, "KEY", "test", true); err != nil {
+			t.Errorf("Log() after Close() error = %v, want nil (documented no-op)", err)
+		}
+		select {
+		case event := <-ch:
+			t.Errorf("Log() after Close() delivered event %+v, want none", event)
+		default:
+			// No event — expected.
+		}
+	})
 
-// countingHandler counts the events that actually reach it.
-type countingHandler struct {
-	events int
-}
+	t.Run("SetEnabled cannot resurrect a closed auditor", func(t *testing.T) {
+		handler := &capturingHandler{}
+		a := NewAuditor(handler, nil, nil, true)
 
-func (h *countingHandler) Log(event Event) error {
-	h.events++
-	return nil
-}
+		if err := a.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
 
-func (h *countingHandler) Close() error { return nil }
+		a.SetEnabled(true)
+		if a.IsEnabled() {
+			t.Fatal("SetEnabled(true) re-enabled a closed auditor")
+		}
 
-// TestAuditor_SetEnabledAfterCloseIsNoop pins the GEN-001 fix: a closed
-// auditor cannot be resurrected by SetEnabled(true) — its handler's
-// resources may already be released, and resuming writes was a
-// use-after-close hazard.
-func TestAuditor_SetEnabledAfterCloseIsNoop(t *testing.T) {
-	handler := &countingHandler{}
-	a := NewAuditor(handler, nil, nil, true)
-
-	if err := a.Close(); err != nil {
-		t.Fatalf("Close() error = %v", err)
-	}
-
-	a.SetEnabled(true)
-	if a.IsEnabled() {
-		t.Fatal("SetEnabled(true) re-enabled a closed auditor")
-	}
-
-	// Log after close stays a no-op success; no event reaches the handler.
-	if err := a.Log(ActionLoad, "KEY", "reason", true); err != nil {
-		t.Fatalf("Log() after Close = %v, want nil (no-op)", err)
-	}
-	if handler.events != 0 {
-		t.Errorf("handler received %d events after Close, want 0", handler.events)
-	}
+		// Log after close stays a no-op success; no event reaches the handler.
+		if err := a.Log(ActionLoad, "KEY", "reason", true); err != nil {
+			t.Fatalf("Log() after Close = %v, want nil (no-op)", err)
+		}
+		if len(handler.events) != 0 {
+			t.Errorf("handler received %d events after Close, want 0", len(handler.events))
+		}
+	})
 }
 
 // TestAuditor_FailClosedLatch verifies the sticky-failure mechanics directly:
@@ -676,25 +692,67 @@ func TestCloseableChannelHandler_BufferFullDrops(t *testing.T) {
 	}
 }
 
-func TestCloseableChannelHandler_CloseChannel(t *testing.T) {
-	handler := NewCloseableChannelHandler(10)
-	ch := handler.Channel()
+// TestCloseableChannelHandler_CloseContract covers the Close contract in one
+// table: close delivers a closed channel (after buffered events drain),
+// repeated Close is idempotent, and Log after Close is refused.
+func TestCloseableChannelHandler_CloseContract(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(t *testing.T, h *CloseableChannelHandler)
+	}{
+		{"close closes the channel after buffered events drain", func(t *testing.T, h *CloseableChannelHandler) {
+			ch := h.Channel()
 
-	// Log an event
-	_ = handler.Log(Event{Action: ActionSet})
+			// Log an event
+			_ = h.Log(Event{Action: ActionSet})
 
-	// Close should close the channel
-	if err := handler.Close(); err != nil {
-		t.Errorf("Close() error = %v", err)
+			// Close should close the channel
+			if err := h.Close(); err != nil {
+				t.Errorf("Close() error = %v", err)
+			}
+
+			// Drain the buffered event first
+			<-ch
+
+			// Channel should be closed now
+			if _, ok := <-ch; ok {
+				t.Error("channel should be closed")
+			}
+		}},
+		{"repeated close is idempotent and IsClosed tracks", func(t *testing.T, h *CloseableChannelHandler) {
+			if h.IsClosed() {
+				t.Error("IsClosed() = true before Close(), want false")
+			}
+
+			// Close multiple times should not error
+			for i := 0; i < 3; i++ {
+				if err := h.Close(); err != nil {
+					t.Errorf("Close() #%d error = %v", i+1, err)
+				}
+			}
+
+			if !h.IsClosed() {
+				t.Error("IsClosed() should return true")
+			}
+		}},
+		{"log after close is refused", func(t *testing.T, h *CloseableChannelHandler) {
+			// Close first
+			if err := h.Close(); err != nil {
+				t.Errorf("Close() error = %v", err)
+			}
+
+			// Log after close should return error
+			if err := h.Log(Event{Action: ActionSet}); err == nil {
+				t.Error("Log() after Close() should return error")
+			}
+		}},
 	}
 
-	// Drain the buffered event first
-	<-ch
-
-	// Channel should be closed now
-	_, ok := <-ch
-	if ok {
-		t.Error("channel should be closed")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := NewCloseableChannelHandler(10)
+			tt.run(t, handler)
+		})
 	}
 }
 
@@ -728,21 +786,6 @@ func TestCloseableChannelHandler_ReceiverUnblocks(t *testing.T) {
 	}
 }
 
-func TestCloseableChannelHandler_LogAfterClose(t *testing.T) {
-	handler := NewCloseableChannelHandler(10)
-
-	// Close first
-	if err := handler.Close(); err != nil {
-		t.Errorf("Close() error = %v", err)
-	}
-
-	// Log after close should return error
-	err := handler.Log(Event{Action: ActionSet})
-	if err == nil {
-		t.Error("Log() after Close() should return error")
-	}
-}
-
 // TestCloseableChannelHandler_CloseDuringUnbufferedSend pins the unbuffered
 // send's done-branch: a Log blocked because no receiver is ready must return
 // "handler is closed" (counting the drop) when Close interrupts it, instead
@@ -769,27 +812,6 @@ func TestCloseableChannelHandler_CloseDuringUnbufferedSend(t *testing.T) {
 	}
 	if got := handler.DroppedEvents(); got != 1 {
 		t.Errorf("DroppedEvents() = %d, want 1 (interrupted send counted)", got)
-	}
-}
-
-// TestCloseableChannelHandler_CloseLifecycle covers the Close contract in one
-// place: repeated Close is idempotent, and IsClosed reports both states.
-func TestCloseableChannelHandler_CloseLifecycle(t *testing.T) {
-	handler := NewCloseableChannelHandler(10)
-
-	if handler.IsClosed() {
-		t.Error("IsClosed() = true before Close(), want false")
-	}
-
-	// Close multiple times should not error
-	for i := 0; i < 3; i++ {
-		if err := handler.Close(); err != nil {
-			t.Errorf("Close() #%d error = %v", i+1, err)
-		}
-	}
-
-	if !handler.IsClosed() {
-		t.Error("IsClosed() should return true")
 	}
 }
 
@@ -870,9 +892,7 @@ func TestAuditEventPool_Boundary(t *testing.T) {
 		// sync.Pool may serve any previously pooled victim, so poison it
 		// with several foreign objects to make the type-check fallback
 		// observable regardless of which one Get returns.
-		for i := 0; i < 4; i++ {
-			auditEventPool.Put(new(int))
-		}
+		poisonPool(&auditEventPool)
 		ev := getAuditEvent()
 		if ev == nil {
 			t.Fatal("getAuditEvent() = nil, want a fresh fallback Event")
@@ -895,17 +915,18 @@ func TestChannelHandlerNilChannel(t *testing.T) {
 	}
 }
 
-// eventCapturer collects events for assertions.
-type eventCapturer struct {
+// capturingHandler records every delivered event so tests can assert both
+// delivery counts and full event contents (sequential use only).
+type capturingHandler struct {
 	events []Event
 }
 
-func (c *eventCapturer) Log(event Event) error {
-	c.events = append(c.events, event)
+func (h *capturingHandler) Log(event Event) error {
+	h.events = append(h.events, event)
 	return nil
 }
 
-func (c *eventCapturer) Close() error { return nil }
+func (h *capturingHandler) Close() error { return nil }
 
 // TestAuditor_PanickingCallbacksFailSafe pins the panic guards on the
 // user-supplied isSensitive/masker callbacks (safeIsSensitive /
@@ -913,8 +934,8 @@ func (c *eventCapturer) Close() error { return nil }
 // fail SAFE — the key is treated as sensitive and hidden entirely — instead
 // of crashing the caller of Log.
 func TestAuditor_PanickingCallbacksFailSafe(t *testing.T) {
-	cap := &eventCapturer{}
-	a := NewAuditor(cap,
+	captured := &capturingHandler{}
+	a := NewAuditor(captured,
 		func(string) bool { panic("isSensitive boom") },
 		func(key, value string) string { panic("masker boom") },
 		true,
@@ -923,14 +944,85 @@ func TestAuditor_PanickingCallbacksFailSafe(t *testing.T) {
 	if err := a.Log(ActionGet, "SECRET_KEY", "read", true); err != nil {
 		t.Fatalf("Log() error = %v", err)
 	}
-	if len(cap.events) != 1 {
-		t.Fatalf("captured %d events, want 1", len(cap.events))
+	if len(captured.events) != 1 {
+		t.Fatalf("captured %d events, want 1", len(captured.events))
 	}
-	ev := cap.events[0]
+	ev := captured.events[0]
 	if !ev.Masked {
 		t.Error("Masked = false, want true (panicking isSensitive fails safe)")
 	}
 	if ev.Key != "[MASKED]" {
 		t.Errorf("Key = %q, want [MASKED] (panicking masker fails safe)", ev.Key)
 	}
+}
+
+// nopAuditHandler accepts every event: with it, the ONLY source of Failures
+// is the race-window drop path, which makes the accounting assertions below
+// sharp instead of drowned in handler errors.
+type nopAuditHandler struct{}
+
+func (nopAuditHandler) Log(Event) error  { return nil }
+func (nopAuditHandler) Close() error     { return nil }
+
+// TestAuditor_RaceWindowDropAccounted pins the GEN-001 accounting for events
+// dropped in the disable/close race window: an event whose caller passed the
+// fast path (auditing enabled at emit time) but lost the re-check under the
+// read lock is a race-window drop, not a clean disable — it must increment
+// Failures and arm the fail-closed latch. A clean disable (fast-path miss)
+// counts nothing.
+func TestAuditor_RaceWindowDropAccounted(t *testing.T) {
+	t.Run("clean disable counts nothing", func(t *testing.T) {
+		a := NewAuditor(nil, nil, nil, false)
+		for i := 0; i < 100; i++ {
+			_ = a.Log(ActionSet, "K", "r", true)
+		}
+		if f := a.Failures(); f != 0 {
+			t.Errorf("disabled auditor accounted %d failures, want 0 (fast-path misses are clean disables)", f)
+		}
+	})
+
+	t.Run("race-window drops are accounted and latched", func(t *testing.T) {
+		a := NewAuditor(nopAuditHandler{}, nil, nil, true)
+		a.SetFailClosed(true)
+		defer func() { _ = a.Close() }() // best-effort cleanup
+
+		stop := make(chan struct{})
+		togglerDone := make(chan struct{})
+		go func() { // drives the disable/close race window
+			defer close(togglerDone)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				a.SetEnabled(false)
+				a.SetEnabled(true)
+				runtime.Gosched()
+			}
+		}()
+
+		var loggerWG sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			loggerWG.Add(1)
+			go func() {
+				defer loggerWG.Done()
+				for j := 0; j < 2000; j++ {
+					_ = a.Log(ActionSet, "K", "r", true)
+				}
+			}()
+		}
+		loggerWG.Wait()
+		close(stop)
+		<-togglerDone
+
+		// SHARP invariant: with a nop handler, a handler error is impossible —
+		// every counted failure is a race-window drop, and fail-closed must
+		// have latched each of them (first one wins).
+		if f := a.Failures(); f > 0 {
+			if err := a.TakeFailure(); err == nil {
+				t.Errorf("%d race-window drops counted but the fail-closed latch is empty", f)
+			}
+		}
+	})
 }

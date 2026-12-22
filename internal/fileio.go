@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // MarshalEnv converts a map to .env file format.
@@ -34,14 +35,20 @@ func MarshalEnv(m map[string]string, sorted bool) (string, error) {
 	// emitting anything. Validated in sorted key order: map iteration is
 	// randomized, so with several offending keys the REPORTED error
 	// alternated across runs (the emit loop already sorts when sorted=true).
-	for _, k := range slices.Sorted(maps.Keys(m)) {
+	// When sorted=true the emit slice IS the validation order — one sorted
+	// slice serves both; when sorted=false the emit order stays map-random
+	// and validation runs over a separate sorted copy.
+	if sorted {
+		sort.Strings(keys)
+	}
+	validateKeys := keys
+	if !sorted {
+		validateKeys = slices.Sorted(maps.Keys(m))
+	}
+	for _, k := range validateKeys {
 		if err := validateEnvKeyForMarshal(k); err != nil {
 			return "", err
 		}
-	}
-
-	if sorted {
-		sort.Strings(keys)
 	}
 
 	buf := GetBuilder()
@@ -198,6 +205,13 @@ func validateEnvKeyForMarshal(key string) error {
 	if key == "" {
 		return &MarshalError{Field: "key", Message: "key cannot be empty"}
 	}
+	// Hard key-length ceiling: the loader rejects keys over MaxKeyLength
+	// (hard-capped at HardMaxKeyLength), so a longer key could never round-trip
+	// (SEC-06). The .env writer has no nesting recursion, but the shared
+	// ceiling keeps the three writers uniform.
+	if len(key) > HardMaxKeyLength {
+		return &MarshalError{Field: "key", Message: fmt.Sprintf("key exceeds the hard length limit (%d bytes) and cannot round-trip through marshal output", HardMaxKeyLength)}
+	}
 	for i := 0; i < len(key); i++ {
 		c := key[i]
 		if c < 0x20 || c == 0x7F {
@@ -234,6 +248,13 @@ func validateYAMLKeyForMarshal(key string) error {
 	if key == "" {
 		return &MarshalError{Field: "key", Message: "key cannot be empty"}
 	}
+	// Hard key-length ceiling: see validateEnvKeyForMarshal. This bound is
+	// also a DoS stop here — nestFlatKey builds one nesting level per
+	// '_'-separated key segment, so an uncapped key drives writeYAMLNode's
+	// recursion (and encoding/json's) to an uncatchable fatal stack overflow.
+	if len(key) > HardMaxKeyLength {
+		return &MarshalError{Field: "key", Message: fmt.Sprintf("key exceeds the hard length limit (%d bytes) and cannot round-trip through marshal output", HardMaxKeyLength)}
+	}
 	for i := 0; i < len(key); i++ {
 		c := key[i]
 		if c < 0x20 || c == 0x7F {
@@ -266,6 +287,12 @@ func validateYAMLKeyForMarshal(key string) error {
 func validateJSONKeyForMarshal(key string) error {
 	if key == "" {
 		return &MarshalError{Field: "key", Message: "key cannot be empty"}
+	}
+	// Hard key-length ceiling: see validateYAMLKeyForMarshal — same SEC-06
+	// round-trip bound and the same recursion-depth stop for the nested
+	// tree this format builds.
+	if len(key) > HardMaxKeyLength {
+		return &MarshalError{Field: "key", Message: fmt.Sprintf("key exceeds the hard length limit (%d bytes) and cannot round-trip through marshal output", HardMaxKeyLength)}
 	}
 	if !IsValidJSONKey(key) {
 		return &MarshalError{Field: "key", Message: "key cannot be represented in JSON output: fails the loader key pattern (letters, digits, '_', '@', '-', '.')"}
@@ -322,7 +349,7 @@ func marshalToJSON(m map[string]string, sorted bool) ([]byte, error) {
 		if err := validateJSONKeyForMarshal(k); err != nil {
 			return nil, err
 		}
-		if err := validateValueForMarshal(m[k]); err != nil {
+		if err := validateJSONValueForMarshal(m[k]); err != nil {
 			return nil, err
 		}
 	}
@@ -428,6 +455,26 @@ func validateValueForMarshal(value string) error {
 	return nil
 }
 
+// validateJSONValueForMarshal is the JSON-specific value gate on top of the
+// shared baseline: the loader's UTF-8 check is off by default (ValidateUTF8),
+// so the store can hold invalid UTF-8, but encoding/json rewrites every
+// invalid byte to U+FFFD on encode — a JSON Marshal→load cycle would
+// silently return a different value (SEC-06). The YAML writer is
+// byte-transparent, so it keeps accepting such values and the restriction
+// stays scoped to the format that cannot represent them faithfully.
+func validateJSONValueForMarshal(value string) error {
+	if err := validateValueForMarshal(value); err != nil {
+		return err
+	}
+	if !utf8.ValidString(value) {
+		return &MarshalError{
+			Field:   "value",
+			Message: "value contains invalid UTF-8 that JSON marshal output would silently rewrite (U+FFFD), breaking the Marshal→load round-trip",
+		}
+	}
+	return nil
+}
+
 // inferJSONType converts a string to a typed JSON value only when the
 // conversion round-trips: the canonical re-rendering must equal the input
 // string, so a Marshal→load cycle returns the original value ("7"→7,
@@ -456,7 +503,13 @@ func inferJSONType(value string) interface{} {
 	// timestamps) the Marshal→Load cycle silently mutates the value, so such
 	// spellings stay strings.
 	if i, err := strconv.ParseInt(value, 10, 64); err == nil && strconv.FormatInt(i, 10) == value {
-		if f := float64(i); float64(int64(f)) == f && strconv.FormatInt(int64(f), 10) == value {
+		// Range guard before converting f back through int64: near MaxInt64
+		// the float64(i) rounding can land on 2^63, where int64(f) is
+		// implementation-defined (INT64_MIN wrap on amd64, saturation on
+		// arm64) — the explicit bound makes the below-range decision
+		// identical on every platform (see formatFloatLeaf).
+		if f := float64(i); f >= -9223372036854775808.0 && f < 9223372036854775808.0 &&
+			float64(int64(f)) == f && strconv.FormatInt(int64(f), 10) == value {
 			return i
 		}
 		return value
@@ -473,7 +526,9 @@ func inferJSONType(value string) interface{} {
 		if math.IsNaN(f) || math.IsInf(f, 0) {
 			return value
 		}
-		if f == float64(int64(f)) {
+		// Same exact-integer range guard as formatFloatLeaf: only an f inside
+		// [-2^63, 2^63) may convert through int64.
+		if f >= -9223372036854775808.0 && f < 9223372036854775808.0 && f == float64(int64(f)) {
 			if strconv.FormatInt(int64(f), 10) == value {
 				return f
 			}

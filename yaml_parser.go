@@ -30,6 +30,10 @@ func yamlFlattenConfigFrom(cfg Config) internal.YAMLFlattenConfig {
 		BoolAsString:     cfg.YAMLBoolAsString,
 		MaxDepth:         normalizeStructuredDepth(cfg.YAMLMaxDepth),
 		DuplicateKey:     cfg.DuplicateKeyPolicy,
+		// In-flight entry bound: fail fast inside the flattener instead of
+		// building ~1300×-amplified transient heap the post-flatten
+		// MaxVariables check only then rejects (CWE-400).
+		MaxEntries: cfg.MaxVariables,
 	}
 }
 
@@ -53,7 +57,8 @@ func (p *yamlParser) Parse(r io.Reader, filename string) (map[string]string, err
 			return nil, err
 		}
 		defer internal.ReleaseValue(value)
-		return internal.FlattenYAML(value, p.flatten)
+		flat, err := internal.FlattenYAML(value, p.flatten)
+		return flat, p.canonicalVariablesError(err)
 	})
 }
 
@@ -95,6 +100,7 @@ func (p *yamlParser) ParseAll(r io.Reader, filename string) ([]map[string]string
 	for i, value := range values {
 		flat, err := internal.FlattenYAML(value, p.flatten)
 		if err != nil {
+			err = p.canonicalVariablesError(err)
 			_ = p.auditor.LogError(internal.ActionParse, "", "invalid YAML document "+strconv.Itoa(i+1)+": "+MaskSensitiveInString(err.Error()))
 			return nil, err
 		}

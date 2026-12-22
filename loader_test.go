@@ -8,9 +8,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -3573,6 +3576,54 @@ func TestSetDelete_AuditGating(t *testing.T) {
 	}
 }
 
+// TestAuditDisabled_NoErrorEventsToCustomAuditor extends the AuditEnabled
+// gating contract to the ERROR paths: the loader's LogError calls (key/value
+// validation failures) previously bypassed the flag for a CustomAuditor —
+// the built-in auditor suppressed them internally, the custom channel
+// received them, and the two channels disagreed. The wrapper now carries the
+// same construction-time gate as the built-in auditor.
+func TestAuditDisabled_NoErrorEventsToCustomAuditor(t *testing.T) {
+	t.Run("disabled: invalid-key Set delivers no events", func(t *testing.T) {
+		rec := &recordingAuditor{}
+		cfg := DefaultConfig()
+		cfg.Filenames = nil
+		cfg.CustomAuditor = rec
+		cfg.AuditEnabled = false
+		loader, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer func() { _ = loader.Close() }() // best-effort cleanup
+
+		if err := loader.Set("BAD KEY!", "value"); err == nil {
+			t.Fatal("Set(invalid key) error = nil, want a validation error")
+		}
+		if rec.count != 0 {
+			t.Errorf("error-path events reached the custom auditor with AuditEnabled=false: %d", rec.count)
+		}
+	})
+
+	t.Run("enabled: the same error still reaches the custom auditor", func(t *testing.T) {
+		rec := &recordingAuditor{}
+		cfg := DefaultConfig()
+		cfg.Filenames = nil
+		cfg.CustomAuditor = rec
+		cfg.AuditEnabled = true
+		loader, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer func() { _ = loader.Close() }() // best-effort cleanup
+
+		if err := loader.Set("BAD KEY!", "value"); err == nil {
+			t.Fatal("Set(invalid key) error = nil, want a validation error")
+		}
+		if rec.count == 0 {
+			t.Error("error event not delivered with AuditEnabled=true; the gate over-blocks")
+		}
+	})
+}
+
 // closableParser is a minimal EnvParser whose Close records being called.
 type closableParser struct {
 	closed *bool
@@ -3808,4 +3859,249 @@ func TestNew_CleanupCloseFailurePreservesLoadError(t *testing.T) {
 	if !handler.closeCalled {
 		t.Error("factory teardown during cleanup never reached the audit handler's Close")
 	}
+}
+
+// ============================================================================
+// Set/Delete Process-Environment Hygiene
+// ============================================================================
+
+// TestLoader_SetAutoApplyThenDelete verifies that a variable applied to the
+// environment via Set (AutoApply) is removed from the environment when
+// deleted. Regression test: Set previously did not set l.applied, so Delete
+// skipped Unsetenv and leaked the variable into the process environment.
+func TestLoader_SetAutoApplyThenDelete(t *testing.T) {
+	fs := newTestFileSystem()
+
+	cfg := DefaultConfig()
+	cfg.FileSystem = fs
+	cfg.AutoApply = true
+	loader, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = loader.Close() }() // best-effort cleanup
+
+	if err := loader.Set("KEY", "value"); err != nil {
+		t.Fatalf("Set() error = %v", err)
+	}
+	if !loader.IsApplied() {
+		t.Error("IsApplied() = false after Set() with AutoApply")
+	}
+	if _, ok := fs.LookupEnv("KEY"); !ok {
+		t.Fatal("KEY should be set in the environment after Set() with AutoApply")
+	}
+
+	if err := loader.Delete("KEY"); err != nil {
+		t.Fatalf("Delete() error = %v", err)
+	}
+	if _, ok := fs.LookupEnv("KEY"); ok {
+		t.Error("KEY should be removed from the environment after Delete()")
+	}
+}
+
+// TestLoader_Set_AutoApplySkipsExistingEnv verifies that Set with AutoApply
+// honors the same skip policy as Apply: with OverwriteExisting disabled, a
+// variable that already exists in the process environment is not overwritten
+// there, while the loader's in-memory value is still updated (D-002/M-3:
+// Set previously called Setenv unconditionally, diverging from Apply).
+func TestLoader_Set_AutoApplySkipsExistingEnv(t *testing.T) {
+	fs := newTestFileSystem()
+	fs.env["EXISTING"] = "original"
+
+	cfg := DefaultConfig() // OverwriteExisting defaults to false
+	cfg.FileSystem = fs
+	cfg.AutoApply = true
+	loader, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = loader.Close() }() // best-effort cleanup
+
+	if err := loader.Set("EXISTING", "updated"); err != nil {
+		t.Fatalf("Set() error = %v", err)
+	}
+	if got := fs.env["EXISTING"]; got != "original" {
+		t.Errorf("env[\"EXISTING\"] = %q, want %q (process env must not be overwritten)", got, "original")
+	}
+	if got, ok := loader.Lookup("EXISTING"); !ok || got != "updated" {
+		t.Errorf("Lookup(\"EXISTING\") = %q, %v; want %q, true (in-memory value is still updated)", got, ok, "updated")
+	}
+
+	// Keys absent from the process environment are still applied.
+	if err := loader.Set("NEW_KEY", "v"); err != nil {
+		t.Fatalf("Set(NEW_KEY) error = %v", err)
+	}
+	if got := fs.env["NEW_KEY"]; got != "v" {
+		t.Errorf("env[\"NEW_KEY\"] = %q, want %q", got, "v")
+	}
+
+	// With OverwriteExisting the existing process-env value IS overwritten.
+	cfgOverwrite := cfg
+	cfgOverwrite.OverwriteExisting = true
+	loader2, err := New(cfgOverwrite)
+	if err != nil {
+		t.Fatalf("New(overwrite) error = %v", err)
+	}
+	defer func() { _ = loader2.Close() }()
+	if err := loader2.Set("EXISTING", "updated2"); err != nil {
+		t.Fatalf("Set(overwrite) error = %v", err)
+	}
+	if got := fs.env["EXISTING"]; got != "updated2" {
+		t.Errorf("env[\"EXISTING\"] = %q, want %q with OverwriteExisting", got, "updated2")
+	}
+}
+
+// TestLoader_DeleteForeignEnvVar verifies Delete does not unset process
+// environment variables the loader never applied. Regression test: Delete
+// unset ANY key once the loader had applied something, clobbering foreign
+// process variables like HOME.
+func TestLoader_DeleteForeignEnvVar(t *testing.T) {
+	fs := newTestFileSystem()
+	if err := fs.Setenv("FOREIGN_KEY", "original"); err != nil {
+		t.Fatalf("Setenv() error = %v", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.FileSystem = fs
+	cfg.AutoApply = true
+	loader, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	defer func() { _ = loader.Close() }() // best-effort cleanup
+
+	// Loader applied something of its own, then a foreign key is deleted.
+	if err := loader.Set("OWN_KEY", "v"); err != nil {
+		t.Fatalf("Set() error = %v", err)
+	}
+	if !loader.IsApplied() {
+		t.Fatal("IsApplied() = false after applied Set()")
+	}
+
+	if err := loader.Delete("FOREIGN_KEY"); err != nil {
+		t.Fatalf("Delete() error = %v", err)
+	}
+	if v, ok := fs.LookupEnv("FOREIGN_KEY"); !ok || v != "original" {
+		t.Errorf("foreign env var clobbered by Delete(): value = %q, exists = %v", v, ok)
+	}
+	// (The applied-key cleanup half of the Delete contract — Set with
+	// AutoApply, then Delete, then the env var is gone — is pinned by
+	// TestLoader_SetAutoApplyThenDelete above and TestLoader_ConcurrentAutoApply.)
+}
+
+// setAuditRecorder is a FullAuditLogger that records Log calls as
+// "key|reason|success" entries and LogError calls as "error:key|errMsg"
+// entries, so the audit-branch boundary tests can pin exact event shapes.
+type setAuditRecorder struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *setAuditRecorder) Log(action AuditAction, key, reason string, success bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, key+"|"+reason+"|"+strconv.FormatBool(success))
+	return nil
+}
+
+func (r *setAuditRecorder) LogError(action AuditAction, key, errMsg string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, "error:"+key+"|"+errMsg)
+	return nil
+}
+
+func (r *setAuditRecorder) LogWithFile(action AuditAction, key, file, reason string, success bool) error {
+	return nil
+}
+
+func (r *setAuditRecorder) LogWithDuration(action AuditAction, key, reason string, success bool, d time.Duration) error {
+	return nil
+}
+
+func (r *setAuditRecorder) Close() error { return nil }
+
+func (r *setAuditRecorder) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.events...)
+}
+
+// TestLoader_Set_AuditEventBranches pins the three Set audit branches the
+// flag matrix reaches: the overwrite fast path logs success, the no-overwrite
+// skip logs the skip reason, and the capability-less validator fallback
+// audits the key rejection through LogError.
+func TestLoader_Set_AuditEventBranches(t *testing.T) {
+	t.Run("overwrite fast path logs success", func(t *testing.T) {
+		rec := &setAuditRecorder{}
+		cfg := DefaultConfig()
+		cfg.Filenames = nil
+		cfg.CustomAuditor = rec
+		cfg.AuditEnabled = true
+		cfg.OverwriteExisting = true // Set fast path: no write lock, no AutoApply
+		loader, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer func() { _ = loader.Close() }() // best-effort cleanup
+
+		if err := loader.Set("KEY", "value"); err != nil {
+			t.Fatalf("Set() error = %v", err)
+		}
+		want := []string{"KEY|set|true"}
+		if got := rec.snapshot(); !reflect.DeepEqual(got, want) {
+			t.Errorf("audit events = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("no-overwrite skip logs the skip reason", func(t *testing.T) {
+		rec := &setAuditRecorder{}
+		cfg := DefaultConfig()
+		cfg.Filenames = nil
+		cfg.CustomAuditor = rec
+		cfg.AuditEnabled = true
+		cfg.OverwriteExisting = false // Set write-lock path
+		loader, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer func() { _ = loader.Close() }() // best-effort cleanup
+
+		if err := loader.Set("KEY", "first"); err != nil {
+			t.Fatalf("Set() #1 error = %v", err)
+		}
+		if err := loader.Set("KEY", "second"); err != nil {
+			t.Fatalf("Set() #2 error = %v", err)
+		}
+		want := []string{"KEY|set|true", "KEY|skipped (no overwrite)|false"}
+		if got := rec.snapshot(); !reflect.DeepEqual(got, want) {
+			t.Errorf("audit events = %v, want %v", got, want)
+		}
+		if v, _ := loader.Lookup("KEY"); v != "first" {
+			t.Errorf("KEY = %q after skipped Set, want %q", v, "first")
+		}
+	})
+
+	t.Run("capability-less validator rejection is audited via LogError", func(t *testing.T) {
+		rec := &setAuditRecorder{}
+		cfg := DefaultConfig()
+		cfg.Filenames = nil
+		cfg.CustomAuditor = rec
+		cfg.AuditEnabled = true
+		cfg.CustomValidator = &recordingKeyValidator{err: ErrInvalidKey}
+		loader, err := New(cfg)
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		defer func() { _ = loader.Close() }() // best-effort cleanup
+
+		err = loader.Set("IN=VALID", "value")
+		if !errors.Is(err, ErrInvalidKey) {
+			t.Fatalf("Set() error = %v, want errors.Is(err, ErrInvalidKey)", err)
+		}
+		want := []string{"error:IN=VALID|" + ErrInvalidKey.Error()}
+		if got := rec.snapshot(); !reflect.DeepEqual(got, want) {
+			t.Errorf("audit events = %v, want %v", got, want)
+		}
+	})
 }

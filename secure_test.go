@@ -320,15 +320,24 @@ func TestSecureMap(t *testing.T) {
 // ============================================================================
 
 func TestClearBytes(t *testing.T) {
-	data := []byte("sensitive data")
-	ClearBytes(data)
+	t.Run("zeroes content", func(t *testing.T) {
+		data := []byte("sensitive data")
+		ClearBytes(data)
 
-	for _, b := range data {
-		if b != 0 {
-			t.Error("ClearBytes() did not zero the data")
-			return
+		for _, b := range data {
+			if b != 0 {
+				t.Error("ClearBytes() did not zero the data")
+				return
+			}
 		}
-	}
+	})
+
+	// Boundary: the len==0 early return must stay a safe no-op (nil and
+	// empty slices would otherwise panic on &b[0]).
+	t.Run("nil and empty slices are no-ops", func(t *testing.T) {
+		ClearBytes(nil)
+		ClearBytes([]byte{})
+	})
 }
 
 // ============================================================================
@@ -584,6 +593,18 @@ func TestNewSecureValue_PoolPoison(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		secureValuePool.Put(new(int))
 	}
+	t.Cleanup(func() {
+		// Drain the poisoned entries so later tests observe a clean pool
+		// (bounded: per-P distribution makes an exact drain impossible;
+		// discarding real values is harmless — the pool refills naturally).
+		for i := 0; i < 32; i++ {
+			switch secureValuePool.Get().(type) {
+			case *SecureValue:
+				// real value discarded; the pool refills naturally
+			}
+		}
+	})
+
 	sv := NewSecureValue("x")
 	if sv == nil {
 		t.Fatal("NewSecureValue() = nil for a poisoned pool")

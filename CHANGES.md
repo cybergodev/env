@@ -4,6 +4,55 @@ All notable changes to the cybergodev/env library will be documented in this fil
 
 ---
 
+## v1.3.3 - Security Hardening, Parser Linearity & Performance (2026-12-23)
+
+### Breaking
+- `KeyPattern` must be an anchored expression (`^...$`) — unanchored patterns were substring-matched and accepted keys containing shell metacharacters into the store (with `AutoApply`, into the process environment); construction now fails with a migration hint
+- The allowed/forbidden key policy is now enforced at every parse boundary — `:=` write-backs (`BENIGN=${LD_PRELOAD:=evil}`), registered custom parsers and the one-shot APIs could previously materialize policy keys into results (with `AutoApply`, into the real process environment); such documents now fail closed
+- YAML indentation integrity: a uniformly root-indented document now loads (previously hard-rejected against a hardcoded base column), while irregular dedents — below the document's root column or to a column matching no enclosing level — are rejected with guidance instead of silently re-parenting keys
+- YAML rejects a `": "` inside a trailing comment (`a #b: c`) — previously stored an empty-value key and dropped the comment
+- Structured formats (JSON/YAML) now enforce a configured custom `KeyPattern` (previously silently ignored — a namespace restriction was bypassable by renaming the file extension)
+- JSON: bare scalar roots (`"hello"`, `42`, `null`) are rejected (previously loaded as an empty map), and distinct keys folding to one uppercase key (`a_b`/`A_B`) raise the documented duplicate-key error (previously silently merged by map iteration order)
+- Struct marshal reports nested-struct-key vs sibling-leaf collisions as an error naming the key (previously resolved by field-declaration order with losers vanishing)
+- Non-finite float literals (`inf`/`NaN` spellings) are rejected as malformed and fall back to defaults in `GetFloat64`, `GetSlice[float64]` and struct mapping (previously stored ±Inf/NaN — `RATE=inf` succeeded where `RATE=1e999` fell back)
+- Text audit-stream format: `LogHandler` renders `action`/`key` quoted — consumers parsing the on-disk text stream must read quoted fields
+
+### Added
+- Panic containment for `Marshaler` callbacks — a panicking user `MarshalEnv` surfaces as an error instead of crashing the process through `Marshal`/`MarshalStruct`
+- CI: nightly mutation-fuzz workflow (10 min per target), GOOS=darwin / GOARCH=386 portability smoke, govulncheck job, Windows non-race test step
+
+### Fixed
+- Quadratic CPU amplification removed (CWE-407): YAML tab-only lines and quoted-scalar key-start scans (0.88 s per 800 KB document → linear)
+- Expansion assignment-limit errors report a dedicated kind instead of the meaningless "depth limit exceeded (0/0)" rendering, and no longer match `ErrExpansionDepth`
+- Expansion under the opt-in `FileThenProcess` scope re-validates process-env-sourced values — raw control bytes/invalid UTF-8 previously entered the store verbatim
+- YAML stream decoder latches parse-level failures — a later `Decode` could previously synthesize a document from rejected remainder text
+- Audit events dropped in the disable/close race window now increment `Failures` and arm the fail-closed latch — compliance callers no longer lose an event with a nil error
+- Oversized values in `Set` now match `ErrInvalidValue` (previously matched no sentinel, breaking the documented contract)
+- Required-keys are satisfied by `${VAR:=default}` write-backs — the parse-time check runs on the final (post-expansion) key set, agreeing with the loader-level check
+- `LoadWithConfig` with a fully zero `Config` applies defaults (previously failed validation with an unrelated `ErrInvalidConfig`; partially-set configs are still rejected)
+- `AuditEnabled=false` now gates error-path `LogError` events on the custom-auditor channel too (both channels share one flag)
+- Indented `export KEY=v` lines parse (previously failed the whole file); the `AllowYamlSyntax` type probe runs on comment-stripped values (`K=null # note`)
+- Sensitive key paths are masked in structured-depth, duplicate-key and collision errors (SEC-005 parity)
+- `&OSFileSystem{}` is recognized as the OS filesystem — symlink resolution was silently downgraded to static-only for the pointer form
+- `NewJSONHandler(nil)` falls back to stderr like `NewLogHandler(nil)`; a custom `FileSystem.Open` returning `(nil, nil)` fails closed instead of nil-panicking
+- Platform-consistent rendering of ±2^63-scale float literals (previously implementation-defined); sorted, deterministic offending-key ordering in structured validation errors
+- YAML lexer repairs: inline-JSON escape-pair line-break desync, and the stray-line diagnostic for plain scalars containing `': '` now names the real cause
+- `Delete` audits only keys that actually existed; `Set`'s AutoApply failure names the masked key
+
+### Changed
+- docs/SECURITY.md: key-pattern anchoring, loader-boundary scope, expansion-security table, sensitive-detection section, YAML indentation/document-marker guarantees, parse-aggregate hard caps, supported versions & disclosure timeline; audit-log examples use `0600` (README bilingual alignment)
+- docs/CONCURRENCY_SAFETY.md: `FileSystem` re-entrancy contract and init-time global-knob contract; godoc discloses AutoApply partial-apply, `Prefix` scope, the `CustomAuditor` raw-key responsibility, `EnvParser.Parse` reentrancy, `AuditEnabled` gating, `Masked()` length disclosure and `Close()`-over-`Release()` lifetime guidance
+- Test suite consolidated: root 18→14 / internal 24→23 files, table-driven dedup and boundary coverage — root coverage 98.2→98.3%, internal 94.0→95.4%, union 97.3→98.0%; resource-leak audit (handle-balance on every load/teardown path) found no leaks; a pool-test double-put race flake was root-caused and fixed, and `-count=2` suite runs are stable
+
+### Performance
+- Structured parsers build the masked rejected-key string only inside rejection branches — previously computed per key per parse and discarded on well-formed documents (~60% of JSON/YAML parse CPU)
+- Aho-Corasick prefilter over the ~190 masking patterns: audit-on no-separator masking 17.05 µs → 0.18 µs per line (−98.9%), allocation-free
+- JSON flat fast path — scalar-leaf documents flatten straight from raw tokens (string-only: −18.9% time / −40% allocs vs the tree walk; nested unchanged, leaf-conversion parity pinned)
+- Expander leaf fast path with literal suffixes (−35.4% on the expansion benchmark); intern front cache widened 1024→4096 slots (slot collisions ~25%→~1% of keys)
+- Audit-disabled parse path skips the masked-line scan entirely; FlattenJSON result maps sized from node counts (no mid-flatten rehash)
+
+---
+
 ## v1.3.2 - YAML Streaming & Multi-Document API, Struct-Tag Chain, Correctness Hardening (2026-11-28)
 
 ### Breaking

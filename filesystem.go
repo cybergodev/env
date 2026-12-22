@@ -16,6 +16,10 @@ import (
 // in their own code; the library never calls them. A minimal in-memory mock
 // for the library's needs only has to implement the four core methods plus
 // Open returning a File.
+//
+// Re-entrancy: the library calls Setenv/Unsetenv/LookupEnv while holding the
+// loader's write lock, so an implementation that calls back into the same
+// Loader (Set/Delete/Apply/Close) from those methods self-deadlocks.
 type FileSystem interface {
 	// Open opens a file for reading.
 	Open(name string) (File, error)

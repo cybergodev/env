@@ -96,7 +96,11 @@ func (e *ValidationError) Error() string {
 
 // Is implements errors.Is for ValidationError.
 // Matches sentinels by rule category:
-//   - ErrInvalidValue: value-related rules (value, null_byte, control_char, utf8)
+//   - ErrInvalidValue: value-related rules (value, null_byte, control_char, utf8),
+//     plus the value-length rule ("max_length" on field "value" — Loader.Set's
+//     documented error contract routes every value-content rejection, length
+//     included, through ErrInvalidValue; "max_length" on field "key" stays
+//     matched by ErrInvalidKey instead)
 //   - ErrInvalidKey: key-related rules on field "key" (non_empty, max_length, ascii_only, pattern)
 //   - ErrMissingRequired: rule "required"
 //   - ErrMaxVariables: rule "max_variables"
@@ -106,6 +110,8 @@ func (e *ValidationError) Is(target error) bool {
 		switch e.Rule {
 		case "value", "null_byte", "control_char", "utf8":
 			return true
+		case "max_length":
+			return e.Field == "value"
 		}
 	case ErrInvalidKey:
 		if e.Field == "key" {
@@ -190,6 +196,12 @@ const (
 	// exceeded: expansion-time sites set this so rendering and audit
 	// classification report a cycle, not a meaningless "depth (2/0)" ratio.
 	ExpansionCycleKind
+
+	// ExpansionAssignmentLimitKind indicates the ':=' write-back budget was
+	// exhausted: the total-key ceiling (parsed keys plus assignments) of one
+	// expansion pass. No recursion depth is involved, so it renders as the
+	// limit message and does not match ErrExpansionDepth.
+	ExpansionAssignmentLimitKind
 )
 
 // ExpansionError provides detailed information about variable expansion failures.
@@ -202,13 +214,20 @@ type ExpansionError struct {
 }
 
 // Error implements the error interface.
-// SECURITY: Key names are masked to prevent sensitive information leakage.
-// Only the first 2 characters of the key are shown followed by "***".
+// SECURITY: Key names are masked to prevent sensitive information leakage —
+// sensitive keys render as the fixed "[MASKED]" token (see maskKeyName).
 func (e *ExpansionError) Error() string {
 	// Mask the key to prevent leaking sensitive key names in error messages
 	maskedKey := maskKeyName(e.Key)
 	if e.Kind == ExpansionRequiredKind {
 		return fmt.Sprintf("expansion error: required variable %q is not set", maskedKey)
+	}
+	if e.Kind == ExpansionAssignmentLimitKind {
+		// The budget error carries its full message in Chain (no key, no
+		// depth): rendering it through the depth branch below reported a
+		// meaningless "depth limit exceeded (0/0)" for a limit that involves
+		// no recursion.
+		return "expansion error: " + e.Chain
 	}
 	if e.Key == "" {
 		return fmt.Sprintf("expansion error: depth limit exceeded (%d/%d), chain: %s", e.Depth, e.Limit, e.Chain)
@@ -228,11 +247,19 @@ func (e *ExpansionError) Error() string {
 
 // Is implements errors.Is for ExpansionError.
 // It matches ErrExpansionDepth for depth/cycle violations (ExpansionDepthKind)
-// but not for required-variable errors (ExpansionRequiredKind), which are a
-// distinct failure mode. This makes the previously orphaned ErrExpansionDepth
-// sentinel usable via errors.Is.
+// but not for the distinct failure modes that involve no recursion:
+// required-variable errors (ExpansionRequiredKind) and ':=' assignment-limit
+// errors (ExpansionAssignmentLimitKind). This makes the previously orphaned
+// ErrExpansionDepth sentinel usable via errors.Is.
 func (e *ExpansionError) Is(target error) bool {
-	return target == ErrExpansionDepth && e.Kind != ExpansionRequiredKind
+	if target != ErrExpansionDepth {
+		return false
+	}
+	switch e.Kind {
+	case ExpansionRequiredKind, ExpansionAssignmentLimitKind:
+		return false
+	}
+	return true
 }
 
 // maskKeyName masks a key name for safe error reporting.

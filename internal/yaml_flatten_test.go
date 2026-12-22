@@ -543,6 +543,22 @@ func TestFlattenYAML_InlineJSON(t *testing.T) {
 			want:   map[string]string{"KEY_A_B": "deep"},
 		},
 		{
+			// Flow key parse at end-of-scalar: the truncated object falls
+			// back to the plain-scalar path.
+			name:   "truncated object key at end of scalar",
+			scalar: `{"a"`,
+			cfg:    defaultFlattenCfg(),
+			want:   map[string]string{"KEY": `{"a"`},
+		},
+		{
+			// A trailing backslash inside a double-quoted flow scalar has no
+			// escape target: the scalar stays the raw spelling.
+			name:   "double-quoted scalar with trailing backslash",
+			scalar: `"abc\`,
+			cfg:    defaultFlattenCfg(),
+			want:   map[string]string{"KEY": `"abc\`},
+		},
+		{
 			name:   "array of objects",
 			scalar: `[{"host": "a"}, {"host": "b"}]`,
 			cfg:    defaultFlattenCfg(),
@@ -729,6 +745,46 @@ func TestFlattenYAML_InlineJSON(t *testing.T) {
 			}(),
 			wantErr: true,
 		},
+		// Absorbed from the former TestFlowStyleEscapes pipeline subtests:
+		// the escape-decoding rows pin double-quoted \uXXXX/surrogate decode,
+		// single-quoted doubled-quote folding, the verbatim fallback for
+		// malformed escapes, and YAML flow's tolerated trailing comma in a
+		// MAP (the array form is pinned by the "trailing comma in flow array"
+		// row above).
+		{
+			name:   "double-quoted escapes decode",
+			scalar: `{"esc": "l\u0069ne\nnext", "tab": "a\tb", "cr": "p\rc", "q": "say \"hi\"", "bs": "b\\c", "emoji": "\uD83D\uDE00", "bmp": "caf\u00e9"}`,
+			cfg:    defaultFlattenCfg(),
+			want: map[string]string{
+				"KEY_ESC":   "line\nnext",
+				"KEY_TAB":   "a\tb",
+				"KEY_CR":    "p\rc",
+				"KEY_Q":     `say "hi"`,
+				"KEY_BS":    `b\c`,
+				"KEY_EMOJI": "\U0001F600",
+				"KEY_BMP":   "café",
+			},
+		},
+		{
+			name:   "single-quoted flow doubles quotes",
+			scalar: `{'it': 'it''s', 'pl': 'x'}`,
+			cfg:    defaultFlattenCfg(),
+			want:   map[string]string{"KEY_IT": "it's", "KEY_PL": "x"},
+		},
+		{
+			// A flow value whose escapes are invalid (\u00zz has no hex
+			// digits) is not flow content: the raw spelling stays the scalar.
+			name:   "malformed escape falls back to the plain string",
+			scalar: `{"a": "bad \u00zz"}`,
+			cfg:    defaultFlattenCfg(),
+			want:   map[string]string{"KEY": `{"a": "bad \u00zz"}`},
+		},
+		{
+			name:   "trailing comma in flow map is tolerated",
+			scalar: `{"a": 1,}`,
+			cfg:    defaultFlattenCfg(),
+			want:   map[string]string{"KEY_A": "1"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -758,7 +814,7 @@ func TestFlattenYAML_InlineJSON(t *testing.T) {
 
 // TestFlattenYAML_InlineJSONEmptyKeyMessage pins the YAMLError typing and the
 // under-parent location wording of the inline empty-key rejection, mirroring
-// TestFlattenJSON_EmptyKeyMessage on the JSON side.
+// the empty-key rows of the JSON-side TestFlattenJSON table.
 func TestFlattenYAML_InlineJSONEmptyKeyMessage(t *testing.T) {
 	value := &Value{
 		Type: ValueTypeMap,
@@ -1513,116 +1569,33 @@ func TestYAMLFlowToJSON(t *testing.T) {
 	}
 }
 
-// TestFlowStyleEscapes pins the flow-parser (inline JSON/YAML flow) escape
-// handling: double-quoted escapes decode (including \uXXXX and surrogate
-// pairs), single-quoted flow doubles ” into one quote, malformed escapes
-// fall back to the verbatim plain string, and the JSON re-encoding side
-// (appendJSONString) re-escapes control characters so the value round-trips.
-func TestFlowStyleEscapes(t *testing.T) {
-	t.Run("double-quoted escapes decode", func(t *testing.T) {
-		value := &Value{
-			Type: ValueTypeMap,
-			Map: map[string]*Value{
-				"key": NewScalarValue(`{"esc": "l\u0069ne\nnext", "tab": "a\tb", "cr": "p\rc", "q": "say \"hi\"", "bs": "b\\c", "emoji": "\uD83D\uDE00", "bmp": "caf\u00e9"}`, 1, 1),
-			},
+// TestParseHex4 pins the \uXXXX nibble decoder's boundaries directly: each
+// hex-digit arm (digits, lowercase, uppercase), the too-short/too-long and
+// non-hex rejections, and the empty input. (The pipeline-level escape rows
+// this test used to share a function with live in TestFlattenYAML_InlineJSON;
+// the JSON re-encoding side of escapes is covered by TestYAMLFlowToJSON's
+// appendJSONString rows.)
+func TestParseHex4(t *testing.T) {
+	tests := []struct {
+		in   string
+		want uint32
+		ok   bool
+	}{
+		{"0041", 0x41, true},
+		{"00ff", 0xff, true},
+		{"FFFF", 0xffff, true},
+		{"AbCd", 0xabcd, true},
+		{"abc", 0, false},   // too short
+		{"00zzz", 0, false}, // too long and non-hex
+		{"00g1", 0, false},  // non-hex digit
+		{"", 0, false},
+	}
+	for _, tt := range tests {
+		got, ok := parseHex4(tt.in)
+		if ok != tt.ok || (ok && got != tt.want) {
+			t.Errorf("parseHex4(%q) = (%#x, %v), want (%#x, %v)", tt.in, got, ok, tt.want, tt.ok)
 		}
-		result, err := FlattenYAML(value, defaultFlattenCfg())
-		if err != nil {
-			t.Fatalf("FlattenYAML() error = %v", err)
-		}
-		want := map[string]string{
-			"KEY_ESC":   "line\nnext",
-			"KEY_TAB":   "a\tb",
-			"KEY_CR":    "p\rc",
-			"KEY_Q":     `say "hi"`,
-			"KEY_BS":    `b\c`,
-			"KEY_EMOJI": "\U0001F600",
-			"KEY_BMP":   "café",
-		}
-		for k, exp := range want {
-			if result[k] != exp {
-				t.Errorf("result[%q] = %q, want %q", k, result[k], exp)
-			}
-		}
-	})
-
-	t.Run("malformed escape falls back to the plain string", func(t *testing.T) {
-		// A flow value whose escapes are invalid (\u00zz has no hex digits)
-		// is not flow content: the raw spelling stays the scalar, matching
-		// the documented verbatim fallback.
-		scalar := `{"a": "bad \u00zz"}`
-		value := &Value{
-			Type: ValueTypeMap,
-			Map: map[string]*Value{
-				"key": NewScalarValue(scalar, 1, 1),
-			},
-		}
-		result, err := FlattenYAML(value, defaultFlattenCfg())
-		if err != nil {
-			t.Fatalf("FlattenYAML(%s) error = %v, want verbatim fallback", scalar, err)
-		}
-		if result["KEY"] != scalar {
-			t.Errorf("FlattenYAML(%s) = %q, want the raw scalar (verbatim fallback)", scalar, result["KEY"])
-		}
-	})
-
-	t.Run("trailing comma is valid YAML flow", func(t *testing.T) {
-		// YAML flow collections admit a trailing comma (strict JSON does
-		// not): the flow converter accepts it and the content still
-		// flattens — no verbatim fallback, no error.
-		value := &Value{
-			Type: ValueTypeMap,
-			Map: map[string]*Value{
-				"key": NewScalarValue(`{"a": 1,}`, 1, 1),
-			},
-		}
-		result, err := FlattenYAML(value, defaultFlattenCfg())
-		if err != nil {
-			t.Fatalf("FlattenYAML() error = %v", err)
-		}
-		if result["KEY_A"] != "1" {
-			t.Errorf("result = %v, want KEY_A=1 (flow conversion accepted the trailing comma)", result)
-		}
-	})
-
-	t.Run("single-quoted flow doubles quotes", func(t *testing.T) {
-		value := &Value{
-			Type: ValueTypeMap,
-			Map: map[string]*Value{
-				"key": NewScalarValue(`{'it': 'it''s', 'pl': 'x'}`, 1, 1),
-			},
-		}
-		result, err := FlattenYAML(value, defaultFlattenCfg())
-		if err != nil {
-			t.Fatalf("FlattenYAML() error = %v", err)
-		}
-		if result["KEY_IT"] != "it's" || result["KEY_PL"] != "x" {
-			t.Errorf("result = %v, want IT=it's PL=x", result)
-		}
-	})
-
-	t.Run("parseHex4 boundaries", func(t *testing.T) {
-		tests := []struct {
-			in   string
-			want uint32
-			ok   bool
-		}{
-			{"0041", 0x41, true},
-			{"00ff", 0xff, true},
-			{"FFFF", 0xffff, true},
-			{"AbCd", 0xabcd, true},
-			{"abc", 0, false},   // too short
-			{"00zzz", 0, false}, // too long and non-hex
-			{"00g1", 0, false},  // non-hex digit
-			{"", 0, false},
-		}
-		for _, tt := range tests {
-			got, ok := parseHex4(tt.in)
-			if ok != tt.ok || (ok && got != tt.want) {
-				t.Errorf("parseHex4(%q) = (%#x, %v), want (%#x, %v)", tt.in, got, ok, tt.want, tt.ok)
-			}
-		}
-	})
+	}
 }
 
 // TestFlowSurrogatePairing pins the flow-converter's \uXXXX surrogate-pair
@@ -1673,5 +1646,60 @@ func TestFlowSurrogatePairing(t *testing.T) {
 				t.Errorf("result[KEY] = %q contains U+FFFD (silent rune corruption)", result["KEY"])
 			}
 		})
+	}
+}
+
+// TestCanonicalDecimal pins the exact-spelling check that lets the flattener
+// reuse the input string instead of re-rendering an identical number.
+func TestCanonicalDecimal(t *testing.T) {
+	tests := []struct {
+		input string
+		want  bool
+	}{
+		{"", false},    // defensive: caller contract says non-empty
+		{"0", true},    // zero itself is canonical
+		{"7", true},    // single digit
+		{"123", true},  // plain multi-digit
+		{"-42", true},  // negative
+		{"-0", false},  // negative zero re-renders as "0"
+		{"-", false},   // sign only
+		{"007", false}, // leading zero re-renders as "7"
+		{"+5", false},  // explicit sign is not canonical
+		{"12a", false}, // non-digit tail
+		{"1 2", false}, // embedded space
+		{"١٢٣", false}, // non-ASCII digits
+	}
+	for _, tt := range tests {
+		if got := canonicalDecimal(tt.input); got != tt.want {
+			t.Errorf("canonicalDecimal(%q) = %v, want %v", tt.input, got, tt.want)
+		}
+	}
+}
+
+// TestFlattenDecodedRootScalarLeaksNothing pins the empty-prefix guard on the
+// shared decoded walker: a scalar leaf at the document root (no key to store
+// under) contributes nothing to the result on every leaf type.
+func TestFlattenDecodedRootScalarLeaksNothing(t *testing.T) {
+	cfg := defaultFlattenCfg()
+	opts := decodedFlattenOpts{
+		maxDepth:       cfg.MaxDepth,
+		nullAsEmpty:    cfg.NullAsEmpty,
+		numberAsString: cfg.NumberAsString,
+		delim:          cfg.KeyDelimiter,
+		indexFmt:       cfg.ArrayIndexFormat,
+	}
+	values := []interface{}{
+		nil, true, 3.14, "plain", []interface{}{},
+	}
+	for _, v := range values {
+		result := map[string]string{}
+		err := flattenDecoded(v, "", opts, result, 0,
+			setFlatYAMLValue, yamlDepthError, yamlUnsupportedError, yamlEmptyKeyError)
+		if err != nil {
+			t.Fatalf("flattenDecoded(%#v) error = %v", v, err)
+		}
+		if len(result) != 0 {
+			t.Errorf("flattenDecoded(%#v) stored %v, want nothing at the root", v, result)
+		}
 	}
 }

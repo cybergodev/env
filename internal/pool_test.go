@@ -4,8 +4,17 @@ import (
 	"bytes"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 )
+
+// poisonPool puts four foreign objects into p so that a subsequent Get
+// observes a wrong-typed victim regardless of which pooled entry is served.
+func poisonPool(p *sync.Pool) {
+	for i := 0; i < 4; i++ {
+		p.Put(new(int))
+	}
+}
 
 // ============================================================================
 // Builder Pool Tests
@@ -38,456 +47,363 @@ func TestPutBuilder_LargeBuilder(t *testing.T) {
 }
 
 // ============================================================================
-// Byte Slice Pool Tests
+// Shared Pool Lifecycle Contract
 // ============================================================================
 
-func TestGetByteSlice(t *testing.T) {
-	buf := GetByteSlice()
-	if buf == nil {
-		t.Fatal("GetByteSlice() returned nil")
-	}
-
-	// Slice should be empty but have capacity
-	if len(*buf) != 0 {
-		t.Errorf("Slice length = %d, want 0", len(*buf))
-	}
-	if cap(*buf) < 256 {
-		t.Errorf("Slice capacity = %d, want at least 256", cap(*buf))
-	}
-
-	// Write some data
-	*buf = append(*buf, "test"...)
-	if len(*buf) != 4 {
-		t.Errorf("Slice length after append = %d, want 4", len(*buf))
-	}
-
-	t.Run("falls back on wrong-typed pool entry", func(t *testing.T) {
-		// Poison the pool with an unexpected type; GetByteSlice must return
-		// a freshly allocated, usable slice instead of panicking.
-		// (A pointer value keeps the Put allocation-free per SA6002.)
-		byteSlicePool.Put(new(int))
-		fallback := GetByteSlice()
-		if fallback == nil {
-			t.Fatal("GetByteSlice() returned nil for poisoned pool")
-		}
-		if len(*fallback) != 0 {
-			t.Errorf("fallback slice length = %d, want 0", len(*fallback))
-		}
-		if cap(*fallback) < 256 {
-			t.Errorf("fallback slice capacity = %d, want at least 256", cap(*fallback))
-		}
-	})
+// poolSpec adapts one pool accessor pair to the shared lifecycle contract
+// exercised by TestPoolLifecycle: every pool must hand out reset, usable
+// values, tolerate nil and duplicate Puts, and fall back to a fresh value on
+// a poisoned (wrong-typed) entry.
+type poolSpec struct {
+	name      string
+	get       func() any
+	put       func(any) // accepts nilValue; must tolerate nil and double Puts
+	nilValue  any       // typed nil the pool's Put treats as a no-op
+	fill      func(any) // write observable content into the handle
+	holdsData func(any) bool
+	empty     func(any) bool
+	pool      *sync.Pool // concrete pool, poisoned by the fallback row
+	// getSpec, when set, asserts pool-specific floor guarantees on a fresh
+	// Get (e.g. GetByteSlice's minimum capacity).
+	getSpec func(*testing.T, any)
+	// putClears, when set, pins pool-specific in-place clearing semantics on
+	// Put (e.g. PutByteSlice's SECURITY zeroing).
+	putClears func(*testing.T, any)
 }
 
-// ============================================================================
-// Pool Reuse Tests
-// ============================================================================
-
-func TestBuilderPool_Reuse(t *testing.T) {
-	t.Run("reuse cycle keeps builders usable and reset", func(t *testing.T) {
-		// Get and return multiple times to test pool reuse
-		for i := 0; i < 10; i++ {
-			sb := GetBuilder()
-			sb.WriteString("test")
-			if sb.Len() != 4 {
-				t.Fatalf("builder Len() = %d after WriteString(\"test\"), want 4", sb.Len())
-			}
-			PutBuilder(sb)
-		}
-
-		// Final check
-		sb := GetBuilder()
-		if sb == nil {
-			t.Fatal("GetBuilder() returned nil")
-		}
-		if sb.Len() != 0 {
-			t.Errorf("Final builder length = %d, want 0", sb.Len())
-		}
-		PutBuilder(sb)
-	})
-
-	t.Run("put nil is a no-op and Get still returns a fresh builder", func(t *testing.T) {
-		PutBuilder(nil)
-		sb := GetBuilder()
-		if sb == nil {
-			t.Fatal("GetBuilder() returned nil after PutBuilder(nil)")
-		}
-		if sb.Len() != 0 {
-			t.Errorf("builder length = %d, want 0", sb.Len())
-		}
-		PutBuilder(sb)
-	})
-
-	t.Run("double Put does not corrupt the pool", func(t *testing.T) {
-		sb := GetBuilder()
-		sb.WriteString("dup")
-		PutBuilder(sb)
-		PutBuilder(sb) // second consecutive return must not panic
-		next := GetBuilder()
-		if next == nil {
-			t.Fatal("GetBuilder() returned nil after double Put")
-		}
-		if next.Len() != 0 {
-			t.Errorf("builder length = %d after double Put, want 0", next.Len())
-		}
-		PutBuilder(next)
-	})
-
-	t.Run("poisoned pool entry falls back to a fresh builder", func(t *testing.T) {
-		// Drain the P-local slot first so the poison below is what Get
-		// observes: a leftover legal builder in the private slot would be
-		// served instead and the fallback would never run.
-		held := GetBuilder()
-		// The pool is any-typed; a wrong-typed entry must hit GetBuilder's
-		// defensive type assertion instead of panicking. sync.Pool may serve
-		// any previously pooled victim, so poison it with several foreign
-		// objects to make the fallback observable regardless of which one
-		// Get returns.
-		for i := 0; i < 4; i++ {
-			builderPool.Put(new(int))
-		}
-		sb := GetBuilder()
-		if sb == nil {
-			t.Fatal("GetBuilder() returned nil for poisoned pool")
-		}
-		if sb.Len() != 0 {
-			t.Errorf("fallback builder length = %d, want 0", sb.Len())
-		}
-		sb.WriteString("usable")
-		if sb.Len() != 6 {
-			t.Errorf("fallback builder Len() = %d after WriteString, want 6", sb.Len())
-		}
-		PutBuilder(sb)
-		PutBuilder(held)
-	})
-}
-
-func TestByteSlicePool_Reuse(t *testing.T) {
-	t.Run("reuse cycle keeps slices usable and reset", func(t *testing.T) {
-		// Get and return multiple times to test pool reuse
-		for i := 0; i < 10; i++ {
-			buf := GetByteSlice()
-			*buf = append(*buf, "test"...)
-			if len(*buf) != 4 {
-				t.Fatalf("slice length = %d after appending \"test\", want 4", len(*buf))
-			}
-			PutByteSlice(buf)
-		}
-
-		// Final check
-		buf := GetByteSlice()
-		if len(*buf) != 0 {
-			t.Errorf("Final slice length = %d, want 0", len(*buf))
-		}
-		PutByteSlice(buf)
-	})
-
-	t.Run("put nil is a no-op and Get still returns a fresh slice", func(t *testing.T) {
-		PutByteSlice(nil)
-		buf := GetByteSlice()
-		if buf == nil {
-			t.Fatal("GetByteSlice() returned nil after PutByteSlice(nil)")
-		}
-		if len(*buf) != 0 {
-			t.Errorf("slice length = %d, want 0", len(*buf))
-		}
-		PutByteSlice(buf)
-	})
-
-	t.Run("put clears contents before pooling", func(t *testing.T) {
-		// SECURITY: PutByteSlice zeroes the caller's buffer (pool.go), so
-		// secrets cannot persist in pooled storage.
-		b := []byte("secret")
-		buf := &b
-		PutByteSlice(buf)
-		for i, c := range *buf {
-			if c != 0 {
-				t.Errorf("byte %d = %#x after PutByteSlice, want 0 (contents cleared)", i, c)
-			}
-		}
-	})
-
-	t.Run("double Put does not corrupt the pool", func(t *testing.T) {
-		buf := GetByteSlice()
-		*buf = append(*buf, "dup"...)
-		PutByteSlice(buf)
-		PutByteSlice(buf) // second consecutive return must not panic
-		next := GetByteSlice()
-		if next == nil {
-			t.Fatal("GetByteSlice() returned nil after double Put")
-		}
-		if len(*next) != 0 {
-			t.Errorf("slice length = %d after double Put, want 0", len(*next))
-		}
-		if cap(*next) > MaxPooledByteSliceSize {
-			t.Errorf("slice capacity = %d after double Put, want <= %d", cap(*next), MaxPooledByteSliceSize)
-		}
-		PutByteSlice(next)
-	})
-}
-
-// ============================================================================
-// Byte Slice Size Gate Tests
-// ============================================================================
-
-// TestPutByteSlice_LargeSlice pins the capacity gate in PutByteSlice
-// (pool.go: `cap(*buf) <= MaxPooledByteSliceSize`). The gate is inclusive:
-// a buffer at exactly MaxPooledByteSliceSize stays pool-eligible, while one
-// above the gate is provably discarded — its pointer can never be handed
-// back by a later Get.
-func TestPutByteSlice_LargeSlice(t *testing.T) {
-	t.Run("capacity above the gate is discarded", func(t *testing.T) {
-		oversized := make([]byte, 0, MaxPooledByteSliceSize+1)
-		buf := &oversized
-		PutByteSlice(buf)
-
-		got := GetByteSlice()
-		if got == nil {
-			t.Fatal("GetByteSlice() returned nil after discarding large slice")
-		}
-		if got == buf {
-			t.Fatalf("PutByteSlice pooled a %d-cap buffer; the gate must discard anything above %d",
-				cap(*buf), MaxPooledByteSliceSize)
-		}
-		if cap(*got) > MaxPooledByteSliceSize {
-			t.Errorf("GetByteSlice() capacity = %d, want <= %d", cap(*got), MaxPooledByteSliceSize)
-		}
-		PutByteSlice(got)
-	})
-
-	t.Run("capacity exactly at the gate stays pool-eligible", func(t *testing.T) {
-		atGate := make([]byte, 0, MaxPooledByteSliceSize)
-		buf := &atGate
-		PutByteSlice(buf)
-
-		got := GetByteSlice()
-		if got == nil {
-			t.Fatal("GetByteSlice() returned nil after pooling an at-gate slice")
-		}
-		if len(*got) != 0 {
-			t.Errorf("pooled slice length = %d, want 0", len(*got))
-		}
-		// sync.Pool does not guarantee handing back the most recent Put, so
-		// identity is asserted opportunistically: when this exact buffer does
-		// come back, it proves the inclusive gate let it through intact.
-		if got == buf && cap(*got) != MaxPooledByteSliceSize {
-			t.Errorf("at-gate buffer came back with capacity = %d, want %d", cap(*got), MaxPooledByteSliceSize)
-		}
-		PutByteSlice(got)
-	})
-}
-
-// ============================================================================
-// KeysToUpper Map Pool Tests
-// ============================================================================
-
-// TestKeysToUpperMapPool covers getKeysToUpperMap/putKeysToUpperMap (pool.go),
-// the one pool pair that had no direct tests. The put gate is
-// `size <= MaxPooledMapSize`, checked BEFORE clear() empties the map.
-func TestKeysToUpperMapPool(t *testing.T) {
-	t.Run("get returns a fresh usable map", func(t *testing.T) {
-		m := getKeysToUpperMap()
-		if m == nil {
-			t.Fatal("getKeysToUpperMap() returned nil")
-		}
-		if len(m) != 0 {
-			t.Errorf("map length = %d, want 0", len(m))
-		}
-		m["IE_USABLE"] = true
-		if !m["IE_USABLE"] {
-			t.Error("map returned by getKeysToUpperMap is not usable")
-		}
-		putKeysToUpperMap(m)
-	})
-
-	t.Run("put nil is a no-op", func(t *testing.T) {
-		putKeysToUpperMap(nil)
-	})
-
-	t.Run("round trip clears the map for the next user", func(t *testing.T) {
-		m := getKeysToUpperMap()
-		m["IE_A"] = true
-		m["IE_B"] = true
-		putKeysToUpperMap(m)
-		if len(m) != 0 {
-			t.Errorf("len(m) = %d after putKeysToUpperMap, want 0 (cleared before pooling)", len(m))
-		}
-		next := getKeysToUpperMap()
-		if len(next) != 0 {
-			t.Errorf("len(next) = %d after Get, want 0", len(next))
-		}
-		if _, leaked := next["IE_A"]; leaked {
-			t.Error("stale entry IE_A leaked into the next map from the pool")
-		}
-		putKeysToUpperMap(next)
-	})
-
-	t.Run("map above MaxPooledMapSize is discarded but still cleared", func(t *testing.T) {
-		m := make(map[string]bool)
-		for i := 0; i < MaxPooledMapSize+1; i++ {
-			m[fmt.Sprintf("IE_BIG_%d", i)] = true
-		}
-		putKeysToUpperMap(m)
-		if len(m) != 0 {
-			t.Errorf("len(m) = %d after put, want 0 (cleared even when discarded)", len(m))
-		}
-		// Discard is observable via aliasing: had the oversized map been
-		// pooled, a subsequent Get could hand back that very map, making
-		// writes through it visible in m.
-		next := getKeysToUpperMap()
-		next["IE_ALIAS_PROBE"] = true
-		if _, aliased := m["IE_ALIAS_PROBE"]; aliased {
-			t.Errorf("map with %d entries (limit %d) was pooled; the gate must discard it",
-				MaxPooledMapSize+1, MaxPooledMapSize)
-		}
-		putKeysToUpperMap(next)
-	})
-
-	t.Run("map at exactly MaxPooledMapSize stays pool-eligible", func(t *testing.T) {
-		m := make(map[string]bool)
-		for i := 0; i < MaxPooledMapSize; i++ {
-			m[fmt.Sprintf("IE_AT_%d", i)] = true
-		}
-		putKeysToUpperMap(m) // gate is size <= MaxPooledMapSize: no panic, no discard
-		if len(m) != 0 {
-			t.Errorf("len(m) = %d after put, want 0 (cleared)", len(m))
-		}
-		next := getKeysToUpperMap()
-		if len(next) != 0 {
-			t.Errorf("len(next) = %d after Get, want 0", len(next))
-		}
-		putKeysToUpperMap(next)
-	})
-
-	t.Run("poisoned pool entry falls back to a fresh map", func(t *testing.T) {
-		// The pool is any-typed; a wrong-typed entry must hit
-		// getKeysToUpperMap's defensive type assertion instead of panicking.
-		// Several foreign objects make the fallback observable regardless of
-		// which previously pooled victim Get serves.
-		for i := 0; i < 4; i++ {
-			keysToUpperPool.Put(new(int))
-		}
-		m := getKeysToUpperMap()
-		if m == nil {
-			t.Fatal("getKeysToUpperMap() returned nil for a poisoned pool")
-		}
-		if len(m) != 0 {
-			t.Errorf("fallback map length = %d, want 0", len(m))
-		}
-		m["IE_FALLBACK"] = true
-		if !m["IE_FALLBACK"] {
-			t.Error("fallback map is not usable")
-		}
-		putKeysToUpperMap(m)
-	})
-}
-
-// ============================================================================
-// Constants Tests
-// ============================================================================
-
-func TestPoolConstants(t *testing.T) {
-	// Verify the constants production code actually gates on:
-	// MaxPooledByteSliceSize (PutByteSlice, pool.go) and MaxPooledMapSize
-	// (putKeysToUpperMap, pool.go / expander.go). PutBuilder pools
-	// unconditionally (Reset() drops the buffer, so there is no capacity
-	// left to gate on — the former MaxPooledBuilderSize constant was
-	// removed as dead).
-	if MaxPooledByteSliceSize <= 0 {
-		t.Error("MaxPooledByteSliceSize should be positive")
-	}
-	if MaxPooledMapSize <= 0 {
-		t.Error("MaxPooledMapSize should be positive")
+func TestPoolLifecycle(t *testing.T) {
+	specs := []poolSpec{
+		{
+			name:      "builder pool",
+			get:       func() any { return GetBuilder() },
+			put:       func(v any) { PutBuilder(v.(*strings.Builder)) },
+			nilValue:  (*strings.Builder)(nil),
+			fill:      func(v any) { _, _ = v.(*strings.Builder).WriteString("data") }, // builder writes cannot fail
+			holdsData: func(v any) bool { return v.(*strings.Builder).Len() != 0 },
+			empty:     func(v any) bool { return v.(*strings.Builder).Len() == 0 },
+			pool:      &builderPool,
+		},
+		{
+			name:      "byte slice pool",
+			get:       func() any { return GetByteSlice() },
+			put:       func(v any) { PutByteSlice(v.(*[]byte)) },
+			nilValue:  (*[]byte)(nil),
+			fill:      func(v any) { *v.(*[]byte) = append(*v.(*[]byte), "data"...) },
+			holdsData: func(v any) bool { return len(*v.(*[]byte)) != 0 },
+			empty:     func(v any) bool { return len(*v.(*[]byte)) == 0 },
+			pool:      &byteSlicePool,
+			getSpec: func(t *testing.T, v any) {
+				buf := v.(*[]byte)
+				if len(*buf) != 0 {
+					t.Errorf("slice length = %d, want 0", len(*buf))
+				}
+				if cap(*buf) < 256 {
+					t.Errorf("slice capacity = %d, want at least 256", cap(*buf))
+				}
+			},
+			putClears: func(t *testing.T, v any) {
+				// SECURITY: PutByteSlice zeroes the caller's buffer (pool.go),
+				// so secrets cannot persist in pooled storage.
+				for i, c := range *v.(*[]byte) {
+					if c != 0 {
+						t.Errorf("byte %d = %#x after PutByteSlice, want 0", i, c)
+					}
+				}
+			},
+		},
+		{
+			name:      "keys-to-upper map pool",
+			get:       func() any { return getKeysToUpperMap() },
+			put:       func(v any) { putKeysToUpperMap(v.(map[string]bool)) },
+			nilValue:  map[string]bool(nil),
+			fill:      func(v any) { v.(map[string]bool)["IE_DATA"] = true },
+			holdsData: func(v any) bool { return len(v.(map[string]bool)) != 0 },
+			empty:     func(v any) bool { return len(v.(map[string]bool)) == 0 },
+			pool:      &keysToUpperPool,
+			putClears: func(t *testing.T, v any) {
+				if got := len(v.(map[string]bool)); got != 0 {
+					t.Errorf("len(map) = %d after put, want 0 (cleared before pooling)", got)
+				}
+			},
+		},
+		{
+			name:      "lexer buffer pool",
+			get:       func() any { return getLexerBuffer() },
+			put:       func(v any) { putLexerBuffer(v.(*bytes.Buffer)) },
+			nilValue:  (*bytes.Buffer)(nil),
+			fill:      func(v any) { _, _ = v.(*bytes.Buffer).WriteString("data") }, // buffer writes cannot fail
+			holdsData: func(v any) bool { return v.(*bytes.Buffer).Len() != 0 },
+			empty:     func(v any) bool { return v.(*bytes.Buffer).Len() == 0 },
+			pool:      &lexerBufferPool,
+		},
 	}
 
-	// Verify relationships
-	if MaxPooledByteSliceSize < 4096 {
-		t.Error("MaxPooledByteSliceSize should be at least 4KB")
+	for _, spec := range specs {
+		spec := spec
+		t.Run(spec.name, func(t *testing.T) {
+			t.Run("get returns a reset usable value", func(t *testing.T) {
+				v := spec.get()
+				if v == nil {
+					t.Fatal("get() returned nil")
+				}
+				if !spec.empty(v) {
+					t.Error("fresh value is not reset")
+				}
+				if spec.getSpec != nil {
+					spec.getSpec(t, v)
+				}
+				spec.fill(v)
+				if !spec.holdsData(v) {
+					t.Error("fill made no observable change")
+				}
+				spec.put(v)
+			})
+
+			t.Run("reuse cycle keeps values usable and reset", func(t *testing.T) {
+				for i := 0; i < 10; i++ {
+					v := spec.get()
+					spec.fill(v)
+					if !spec.holdsData(v) {
+						t.Fatalf("cycle %d: fill made no observable change", i)
+					}
+					spec.put(v)
+				}
+				v := spec.get()
+				if !spec.empty(v) {
+					t.Error("value from the pool after reuse is not reset")
+				}
+				spec.put(v)
+			})
+
+			t.Run("put nil is a no-op and get still returns a fresh value", func(t *testing.T) {
+				spec.put(spec.nilValue)
+				v := spec.get()
+				if v == nil || !spec.empty(v) {
+					t.Error("get() after put(nil) did not return a fresh reset value")
+				}
+				spec.put(v)
+			})
+
+			t.Run("double put does not corrupt the pool", func(t *testing.T) {
+				v := spec.get()
+				spec.fill(v)
+				spec.put(v)
+				spec.put(v) // second consecutive return must not panic
+				// Consume BOTH copies the double Put leaves (private slot + shared list) and return only one;
+				// re-returning two copies duplicates the pointer, and a later concurrent Get could hand it to
+				// two goroutines — see the drain rationale on TestLexerBufferPool_NoLeakOnMultipleReturns.
+				first := spec.get()
+				second := spec.get()
+				if first == nil || !spec.empty(first) {
+					t.Error("get() after double put did not return a fresh reset value")
+				}
+				if second == nil || !spec.empty(second) {
+					t.Error("second get() after double put did not return a fresh reset value")
+				}
+				spec.put(first)
+			})
+
+			t.Run("poisoned pool entry falls back to a fresh value", func(t *testing.T) {
+				// Drain the P-local slot first so the poison below is what Get
+				// observes: a leftover legal value in the private slot would be
+				// served instead and the fallback would never run.
+				held := spec.get()
+				// The pool is any-typed; a wrong-typed entry must hit the
+				// defensive type assertion instead of panicking.
+				poisonPool(spec.pool)
+				v := spec.get()
+				if v == nil || !spec.empty(v) {
+					t.Fatal("get() on a poisoned pool did not return a fresh reset value")
+				}
+				spec.fill(v)
+				if !spec.holdsData(v) {
+					t.Error("fallback value is not usable")
+				}
+				spec.put(v)
+				spec.put(held)
+			})
+		})
+
+		if spec.putClears != nil {
+			t.Run(spec.name+" put clears the value in place", func(t *testing.T) {
+				v := spec.get()
+				spec.fill(v)
+				spec.put(v)
+				spec.putClears(t, v)
+			})
+		}
 	}
 }
 
 // ============================================================================
-// Lexer Buffer Pool Tests
+// Shared Pool Capacity-Gate Contract
 // ============================================================================
 
-// TestLexerBufferPool_Lifecycle covers the lexer buffer pool's basic
-// contract in one place: get returns a usable buffer that comes back reset,
-// and put(nil) is a no-op. (The multiple-returns case deliberately lives in
-// its own test BELOW TestLexerBufferPool_ConcurrentAccess: its duplicate
-// pool entries must never be observable to a concurrent Get.)
-func TestLexerBufferPool_Lifecycle(t *testing.T) {
-	t.Run("get returns a usable buffer that resets across the pool", func(t *testing.T) {
-		buf := getLexerBuffer()
-		if buf == nil {
-			t.Fatal("getLexerBuffer() returned nil")
-		}
-
-		buf.WriteString("test data")
-		if buf.Len() != 9 {
-			t.Errorf("Buffer length = %d, want 9", buf.Len())
-		}
-
-		putLexerBuffer(buf)
-
-		buf2 := getLexerBuffer()
-		if buf2.Len() != 0 {
-			t.Errorf("Pooled buffer length = %d, want 0", buf2.Len())
-		}
-		putLexerBuffer(buf2)
-	})
-
-	t.Run("put nil is a no-op", func(t *testing.T) {
-		putLexerBuffer(nil) // must not panic
-	})
+// poolGateCase pins one pool's inclusive capacity gate: a handle strictly
+// above the gate is provably discarded, while one exactly at the gate stays
+// pool-eligible (the put gates in pool.go and yaml_lexer.go).
+type poolGateCase struct {
+	name string
+	// above/atGate build a handle beyond and exactly at the gate.
+	above  func(t *testing.T) any
+	atGate func(t *testing.T) any
+	get    func() any
+	put    func(any)
+	// proveDiscarded shows the oversized handle cannot come back from Get.
+	proveDiscarded func(t *testing.T, got, above any)
+	// proveAt asserts the at-gate handle survives the round trip intact.
+	proveAt func(t *testing.T, got, orig any)
 }
 
-// TestLexerBufferPool_LargeBuffer pins the capacity gate in putLexerBuffer
-// (yaml_lexer.go: `buf.Cap() <= 4096`). Buffers are built with an exact
-// capacity via bytes.NewBuffer because growing through Write does not land
-// on the gate value exactly. The gate is inclusive: Cap 4096 stays
-// pool-eligible, 4097 is provably discarded (its pointer can never come
-// back from a later Get).
-func TestLexerBufferPool_LargeBuffer(t *testing.T) {
-	t.Run("capacity above the gate is discarded", func(t *testing.T) {
-		buf := bytes.NewBuffer(make([]byte, 4097)) // len = cap = 4097
-		if buf.Len() != 4097 {
-			t.Fatalf("sanity: buffer length = %d, want 4097", buf.Len())
-		}
-		putLexerBuffer(buf)
+func TestPoolCapacityGate(t *testing.T) {
+	cases := []poolGateCase{
+		{
+			name: "byte slice pool gate is MaxPooledByteSliceSize inclusive",
+			above: func(t *testing.T) any {
+				oversized := make([]byte, 0, MaxPooledByteSliceSize+1)
+				return &oversized
+			},
+			atGate: func(t *testing.T) any {
+				at := make([]byte, 0, MaxPooledByteSliceSize)
+				return &at
+			},
+			get: func() any { return GetByteSlice() },
+			put: func(v any) { PutByteSlice(v.(*[]byte)) },
+			proveDiscarded: func(t *testing.T, got, above any) {
+				if got.(*[]byte) == above.(*[]byte) {
+					t.Fatalf("PutByteSlice pooled a %d-cap buffer; the gate must discard anything above %d",
+						cap(*above.(*[]byte)), MaxPooledByteSliceSize)
+				}
+				if cap(*got.(*[]byte)) > MaxPooledByteSliceSize {
+					t.Errorf("GetByteSlice() capacity = %d, want <= %d", cap(*got.(*[]byte)), MaxPooledByteSliceSize)
+				}
+			},
+			proveAt: func(t *testing.T, got, orig any) {
+				buf := got.(*[]byte)
+				if len(*buf) != 0 {
+					t.Errorf("pooled slice length = %d, want 0", len(*buf))
+				}
+				// sync.Pool does not guarantee handing back the most recent
+				// Put, so identity is asserted opportunistically: when this
+				// exact buffer does come back, it proves the inclusive gate
+				// let it through intact.
+				if got == orig && cap(*buf) != MaxPooledByteSliceSize {
+					t.Errorf("at-gate buffer came back with capacity = %d, want %d", cap(*buf), MaxPooledByteSliceSize)
+				}
+			},
+		},
+		{
+			name: "keys-to-upper map pool gate is MaxPooledMapSize inclusive",
+			above: func(t *testing.T) any {
+				m := make(map[string]bool)
+				for i := 0; i < MaxPooledMapSize+1; i++ {
+					m[fmt.Sprintf("IE_BIG_%d", i)] = true
+				}
+				return m
+			},
+			atGate: func(t *testing.T) any {
+				m := make(map[string]bool)
+				for i := 0; i < MaxPooledMapSize; i++ {
+					m[fmt.Sprintf("IE_AT_%d", i)] = true
+				}
+				return m
+			},
+			get: func() any { return getKeysToUpperMap() },
+			put: func(v any) { putKeysToUpperMap(v.(map[string]bool)) },
+			proveDiscarded: func(t *testing.T, got, above any) {
+				// The gate is checked before clear: an oversized map is still
+				// emptied for the caller.
+				if got0 := len(above.(map[string]bool)); got0 != 0 {
+					t.Errorf("len(map) = %d after put, want 0 (cleared even when discarded)", got0)
+				}
+				// Discard is observable via aliasing: had the oversized map
+				// been pooled, a subsequent Get could hand back that very map,
+				// making writes through it visible in the oversized map.
+				got.(map[string]bool)["IE_ALIAS_PROBE"] = true
+				if _, aliased := above.(map[string]bool)["IE_ALIAS_PROBE"]; aliased {
+					t.Errorf("map with %d entries (limit %d) was pooled; the gate must discard it",
+						MaxPooledMapSize+1, MaxPooledMapSize)
+				}
+			},
+			proveAt: func(t *testing.T, got, orig any) {
+				next := got.(map[string]bool)
+				if len(next) != 0 {
+					t.Errorf("len(next) = %d after Get, want 0", len(next))
+				}
+				if _, leaked := next["IE_AT_0"]; leaked {
+					t.Error("stale entry leaked into the next map from the pool")
+				}
+			},
+		},
+		{
+			name: "lexer buffer pool gate is 4096 inclusive",
+			above: func(t *testing.T) any {
+				buf := bytes.NewBuffer(make([]byte, 4097)) // len = cap = 4097
+				if buf.Len() != 4097 {
+					t.Fatalf("sanity: buffer length = %d, want 4097", buf.Len())
+				}
+				return buf
+			},
+			atGate: func(t *testing.T) any {
+				// Buffers are built with an exact capacity via bytes.NewBuffer
+				// because growing through Write does not land on the gate
+				// value exactly.
+				buf := bytes.NewBuffer(make([]byte, 0, 4096)) // cap = 4096, len = 0
+				if buf.Cap() != 4096 {
+					t.Fatalf("sanity: buffer Cap = %d, want 4096", buf.Cap())
+				}
+				return buf
+			},
+			get: func() any { return getLexerBuffer() },
+			put: func(v any) { putLexerBuffer(v.(*bytes.Buffer)) },
+			proveDiscarded: func(t *testing.T, got, above any) {
+				if got.(*bytes.Buffer) == above.(*bytes.Buffer) {
+					t.Fatal("putLexerBuffer pooled a 4097-cap buffer; the gate must discard anything above 4096")
+				}
+			},
+			proveAt: func(t *testing.T, got, orig any) {
+				buf := got.(*bytes.Buffer)
+				if buf.Len() != 0 {
+					t.Errorf("pooled buffer length = %d, want 0", buf.Len())
+				}
+				if got == orig && buf.Cap() != 4096 {
+					t.Errorf("at-gate buffer came back with Cap = %d, want 4096", buf.Cap())
+				}
+			},
+		},
+	}
 
-		got := getLexerBuffer()
-		if got == nil {
-			t.Fatal("getLexerBuffer() returned nil after discarding large buffer")
-		}
-		if got == buf {
-			t.Fatal("putLexerBuffer pooled a 4097-cap buffer; the gate must discard anything above 4096")
-		}
-		putLexerBuffer(got)
-	})
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("capacity above the gate is discarded", func(t *testing.T) {
+				above := tc.above(t)
+				tc.put(above)
+				got := tc.get()
+				if got == nil {
+					t.Fatal("get() returned nil after discarding an oversized value")
+				}
+				tc.proveDiscarded(t, got, above)
+				tc.put(got)
+			})
 
-	t.Run("capacity exactly at the gate stays pool-eligible", func(t *testing.T) {
-		buf := bytes.NewBuffer(make([]byte, 0, 4096)) // cap = 4096, len = 0
-		if buf.Cap() != 4096 {
-			t.Fatalf("sanity: buffer Cap = %d, want 4096", buf.Cap())
-		}
-		putLexerBuffer(buf)
-
-		got := getLexerBuffer()
-		if got == nil {
-			t.Fatal("getLexerBuffer() returned nil after pooling an at-gate buffer")
-		}
-		if got.Len() != 0 {
-			t.Errorf("pooled buffer length = %d, want 0", got.Len())
-		}
-		// Opportunistic identity check (sync.Pool does not guarantee the most
-		// recent Put comes back): if the exact buffer is reused, its capacity
-		// must have survived the round trip, proving the inclusive gate.
-		if got == buf && got.Cap() != 4096 {
-			t.Errorf("at-gate buffer came back with Cap = %d, want 4096", got.Cap())
-		}
-		putLexerBuffer(got)
-	})
+			t.Run("capacity exactly at the gate stays pool-eligible", func(t *testing.T) {
+				orig := tc.atGate(t)
+				tc.put(orig) // gate is inclusive: no panic, no discard
+				got := tc.get()
+				if got == nil {
+					t.Fatal("get() returned nil after pooling an at-gate value")
+				}
+				tc.proveAt(t, got, orig)
+				tc.put(got)
+			})
+		})
+	}
 }
+
+// ============================================================================
+// Lexer Buffer Pool: Ordering-Sensitive Tests
+// ============================================================================
 
 func TestLexerBufferPool_ConcurrentAccess(t *testing.T) {
 	// Test concurrent access to the lexer buffer pool

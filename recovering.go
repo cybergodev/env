@@ -33,9 +33,11 @@ import (
 
 // panicError renders a recovered panic as an error, mirroring the format of
 // internal.safeHandlerLog and invokeParserFactory: component name, panic
-// value, and stack.
+// value, and stack. The panic VALUE is masked before rendering: user code
+// panics with values of its own choosing — panic(secret) — and the raw
+// value must not surface in the returned error or the audit latch.
 func panicError(component string, r any) error {
-	return fmt.Errorf("%s panicked: %v\n%s", component, r, debug.Stack())
+	return fmt.Errorf("%s panicked: %v\n%s", component, MaskSensitiveInString(fmt.Sprint(r)), debug.Stack())
 }
 
 // ============================================================================
@@ -233,21 +235,30 @@ var (
 // custom auditors got no such protection, despite being exactly as
 // user-supplied as the handlers are.
 //
+// enabled mirrors the built-in auditor's construction-time gate: with
+// AuditEnabled=false all four Log* methods are no-ops, so error-path events
+// (LogError calls the loader makes without its own AuditEnabled check) obey
+// the same contract as success events instead of reaching a disabled custom
+// auditor. Close and TakeFailure stay live — resource release and the
+// fail-closed latch are not events.
+//
 // Minimal auditors (LogError only) keep the synthesis auditorInterfaceWrapper
 // provides: the wrapper holds one over its own recovered LogError and routes
 // the extended methods through it when the custom auditor does not implement
 // them itself, so event routing is unchanged.
 type recoveringAuditLogger struct {
-	inner  AuditLogger
-	direct FullAuditLogger // non-nil: the custom implements FullAuditLogger; Log* delegates here
-	synth  FullAuditLogger // non-nil: auditorInterfaceWrapper over this wrapper's LogError
-	closer io.Closer
-	taker  interface{ TakeFailure() error }
+	inner   AuditLogger
+	enabled bool
+	direct  FullAuditLogger // non-nil: the custom implements FullAuditLogger; Log* delegates here
+	synth   FullAuditLogger // non-nil: auditorInterfaceWrapper over this wrapper's LogError
+	closer  io.Closer
+	taker   interface{ TakeFailure() error }
 }
 
 // newRecoveringAuditLogger wraps a, snapshotting its optional capabilities.
-func newRecoveringAuditLogger(a AuditLogger) *recoveringAuditLogger {
-	w := &recoveringAuditLogger{inner: a}
+// enabled gates the Log* methods (see the type comment).
+func newRecoveringAuditLogger(a AuditLogger, enabled bool) *recoveringAuditLogger {
+	w := &recoveringAuditLogger{inner: a, enabled: enabled}
 	if full, ok := a.(FullAuditLogger); ok {
 		w.direct = full
 	} else {
@@ -264,6 +275,9 @@ func newRecoveringAuditLogger(a AuditLogger) *recoveringAuditLogger {
 
 // LogError records an error event with panic containment.
 func (w *recoveringAuditLogger) LogError(action AuditAction, key, errMsg string) (err error) {
+	if !w.enabled {
+		return nil
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			err = panicError("custom auditor LogError", r)
@@ -276,6 +290,9 @@ func (w *recoveringAuditLogger) LogError(action AuditAction, key, errMsg string)
 // auditors, the synthesized LogError routing for minimal ones (whose Log
 // routing already passed through LogError before the wrap).
 func (w *recoveringAuditLogger) Log(action AuditAction, key, reason string, success bool) (err error) {
+	if !w.enabled {
+		return nil
+	}
 	if w.direct == nil {
 		return w.synth.Log(action, key, reason, success) // routes through w.LogError (contained)
 	}
@@ -289,6 +306,9 @@ func (w *recoveringAuditLogger) Log(action AuditAction, key, reason string, succ
 
 // LogWithFile records an audit event with file information; see Log.
 func (w *recoveringAuditLogger) LogWithFile(action AuditAction, key, file, reason string, success bool) (err error) {
+	if !w.enabled {
+		return nil
+	}
 	if w.direct == nil {
 		return w.synth.LogWithFile(action, key, file, reason, success)
 	}
@@ -302,6 +322,9 @@ func (w *recoveringAuditLogger) LogWithFile(action AuditAction, key, file, reaso
 
 // LogWithDuration records an audit event with timing; see Log.
 func (w *recoveringAuditLogger) LogWithDuration(action AuditAction, key, reason string, success bool, duration time.Duration) (err error) {
+	if !w.enabled {
+		return nil
+	}
 	if w.direct == nil {
 		return w.synth.LogWithDuration(action, key, reason, success, duration)
 	}

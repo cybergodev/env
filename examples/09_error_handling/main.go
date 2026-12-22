@@ -48,8 +48,7 @@ func demonstrateTypedErrors() {
 	// "1INVALID=x" violates the key pattern (must start with a letter).
 	_, err := env.UnmarshalMap("1INVALID=x")
 	if err != nil {
-		var parseErr *env.ParseError
-		if errors.As(err, &parseErr) {
+		if parseErr, ok := errors.AsType[*env.ParseError](err); ok {
 			fmt.Printf("  ParseError: file=%q line=%d\n", parseErr.File, parseErr.Line)
 		} else {
 			fmt.Printf("  Other error: %v\n", err)
@@ -61,8 +60,7 @@ func demonstrateTypedErrors() {
 		Port int `env:"BAD_INT"`
 	}
 	if err := env.UnmarshalInto(map[string]string{"BAD_INT": "not_a_number"}, &cfg); err != nil {
-		var valErr *env.ValidationError
-		if errors.As(err, &valErr) {
+		if valErr, ok := errors.AsType[*env.ValidationError](err); ok {
 			fmt.Printf("  ValidationError: field=%s message=%s\n", valErr.Field, valErr.Message)
 		}
 	}
@@ -123,8 +121,7 @@ func demonstrateForbiddenKeys() {
 	fmt.Printf("  forbidden: errors.Is(err, ErrForbiddenKey)=%v\n",
 		errors.Is(err, env.ErrForbiddenKey))
 
-	var secErr *env.SecurityError
-	if errors.As(err, &secErr) {
+	if secErr, ok := errors.AsType[*env.SecurityError](err); ok {
 		// Key names are masked in the message; the struct field carries the
 		// sanitized key for programmatic handling.
 		fmt.Printf("  SecurityError: action=%s key=%q\n", secErr.Action, secErr.Key)
@@ -139,20 +136,28 @@ func demonstrateForbiddenKeys() {
 		errors.Is(err, env.ErrForbiddenKey))
 }
 
-// demonstrateExpansionErrors shows expansion failures: reference cycles and
-// the required-variable syntax ${VAR:?message}.
+// demonstrateExpansionErrors shows expansion failures: reference cycles, the
+// recursion-depth limit, and the required-variable syntax ${VAR:?message}.
 func demonstrateExpansionErrors() {
 	fmt.Println("\n=== Expansion Errors (ExpansionError) ===")
 
-	// A reference cycle: A → B → A.
+	// A reference cycle: A → B → A. Cycles match the ErrExpansionDepth
+	// sentinel together with depth violations (the exported ExpansionDepthKind
+	// documents both causes).
 	_, err := env.UnmarshalMap("A=${B}\nB=${A}\n")
 	fmt.Printf("  cycle:    errors.Is(err, ErrExpansionDepth)=%v\n",
 		errors.Is(err, env.ErrExpansionDepth))
 
-	var expErr *env.ExpansionError
-	if errors.As(err, &expErr) {
-		fmt.Printf("  ExpansionError: kind is ExpansionDepthKind: %v\n",
-			expErr.Kind == env.ExpansionDepthKind)
+	// A reference chain deeper than MaxExpansionDepth (default 5) hits the
+	// recursion limit — here the ExpansionError carries
+	// Kind == ExpansionDepthKind with the depth reached and the limit.
+	chain := "V0=${V1}\nV1=${V2}\nV2=${V3}\nV3=${V4}\nV4=${V5}\nV5=${V6}\nV6=${V7}\nV7=x\n"
+	_, err = env.UnmarshalMap(chain)
+	fmt.Printf("  depth:    errors.Is(err, ErrExpansionDepth)=%v\n",
+		errors.Is(err, env.ErrExpansionDepth))
+	if expErr, ok := errors.AsType[*env.ExpansionError](err); ok {
+		fmt.Printf("            kind==ExpansionDepthKind: %v (depth=%d limit=%d)\n",
+			expErr.Kind == env.ExpansionDepthKind, expErr.Depth, expErr.Limit)
 	}
 
 	// ${VAR:?message} requires VAR to be set — fail fast on missing inputs.

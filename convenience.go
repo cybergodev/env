@@ -434,6 +434,10 @@ func Overload(filenames ...string) error {
 //  1. Sets the package-level default loader (used by GetString, GetInt, etc.)
 //  2. Forces AutoApply=true regardless of cfg.AutoApply value
 //
+// cfg follows the standard zero-value contract: a fully zero Config means
+// DefaultConfig(); a partially-set Config is rejected with ErrInvalidConfig
+// — always start from DefaultConfig().
+//
 // For isolated instances without setting the default, use New().
 //
 // Load and Overload are preset shortcuts over the same mechanism: they build
@@ -453,6 +457,13 @@ func Overload(filenames ...string) error {
 //	    log.Fatal(err)
 //	}
 func LoadWithConfig(cfg Config) error {
+	// Zero-value contract first, like New and the one-shot parse APIs: a
+	// fully zero Config means DefaultConfig(). Forcing AutoApply before this
+	// check made Config{} non-zero, so it took the partially-set path and
+	// failed validation on the zero limits with an unrelated error.
+	if cfg.IsZero() {
+		cfg = DefaultConfig()
+	}
 	// Force AutoApply: convenience functions (GetString, etc.) require
 	// variables applied to os.Environ. Use New() for manual control.
 	cfg.AutoApply = true
