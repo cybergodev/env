@@ -48,7 +48,9 @@ var Patterns = []string{
 	"SSN",
 	"SOCIAL_SECURITY",
 	"CREDIT_CARD",
+	"CREDITCARD", // separator-free spelling: CREDIT_CARD is not a substring of it
 	"CARD_NUMBER",
+	"CARDNUMBER", // separator-free spelling: CARD_NUMBER is not a substring of it
 	"CVV",
 	"CVC",
 	"CCV",
@@ -72,6 +74,16 @@ var Patterns = []string{
 	"PWD",      // MYSQL_PWD, DB_PWD, PWD — distinct spelling: PASSWORD lacks PWD
 	"USERNAME", // PII identifier, alongside SSN / CREDIT_CARD below
 
+	// Compound spellings whose separators defeat substring matching.
+	// ACCESS_KEY / CONNECTION_STRING / CARD_NUMBER only fire when the key
+	// spells them contiguously; DB_PASS / PASS_WORD / ACCESSKEY / CONN_STR /
+	// CONNSTRING previously leaked as plaintext through every masked channel.
+	"PASS",       // word-anchored below: DB_PASS, SMTP_PASS — but not COMPASS
+	"PASSCODE",   // TOTP/PIN keys; PASS would not anchor inside this run
+	"ACCESSKEY",  // separator-free ACCESS_KEY
+	"CONN_STR",   // abbreviated CONNECTION_STRING
+	"CONNSTRING", // separator-free CONNECTION_STRING
+
 	// Cloud & Services
 	"AWS_SECRET",
 	"AZURE_KEY",
@@ -86,17 +98,18 @@ var Patterns = []string{
 
 // wordAnchoredPatterns names patterns that IsKey matches only at identifier
 // boundaries rather than as substrings (SEC-006). Short tokens like AUTH,
-// PAN and PWD over-match ordinary words as substrings — AUTHOR/AUTHORITY,
-// COMPANY/PANCAKE/EXPAND/JAPAN/SPANISH, MONKEY — turning benign keys into
-// false "sensitive" hits that degrade audit-log readability. They stay in
-// Patterns (AUTH, PAN, PWD) so SanitizeForLog keeps deriving their "key="
-// forms, where over-masking is the documented safe direction. USERNAME is
-// word-anchored too: it lives in Patterns for the "username=" sanitize form,
-// and a bare "USERNAME" still classifies as sensitive — it sits at identifier
-// boundaries on both ends, so the anchored match fires (pinned by
-// sensitive_test.go). The anchor only stops SUBSTRING over-matches such as
-// "USERNAMES" or a longer embedded identifier run.
-var wordAnchoredPatterns = []string{"AUTH", "PAN", "PWD", "USERNAME"}
+// PAN, PWD and PASS over-match ordinary words as substrings — AUTHOR/
+// AUTHORITY, COMPANY/PANCAKE/EXPAND/JAPAN/SPANISH, MONKEY, COMPASS/BYPASS/
+// SURPASS — turning benign keys into false "sensitive" hits that degrade
+// audit-log readability. They stay in Patterns (AUTH, PAN, PWD, PASS) so
+// SanitizeForLog keeps deriving their "key=" forms, where over-masking is
+// the documented safe direction. USERNAME is word-anchored too: it lives in
+// Patterns for the "username=" sanitize form, and a bare "USERNAME" still
+// classifies as sensitive — it sits at identifier boundaries on both ends,
+// so the anchored match fires (pinned by sensitive_test.go). The anchor only
+// stops SUBSTRING over-matches such as "USERNAMES" or a longer embedded
+// identifier run.
+var wordAnchoredPatterns = []string{"AUTH", "PAN", "PWD", "USERNAME", "PASS"}
 
 // wordAnchoredSet is the membership view of wordAnchoredPatterns, used to skip
 // those patterns during IsKey's substring pass (they are re-checked at word
@@ -124,17 +137,19 @@ var wordAnchoredSet = func() map[string]bool {
 var sanitizeEqualsPatterns = buildSanitizeEqualsPatterns()
 
 func buildSanitizeEqualsPatterns() []string {
-	out := make([]string, 0, len(Patterns))
+	out := make([]string, 0, 4*len(Patterns))
 	for _, p := range Patterns {
 		lower := strings.ToLower(p)
 		out = append(out, lower+"=")
-		// Hyphen spellings: the structured key space admits '-' where the
-		// .env convention uses '_', so "api-key=..." / "public-key: ..."
-		// must mask like their underscore forms (IsKey normalizes the same
-		// way). The colon and bare-key lists derive from this one, so the
-		// variants propagate automatically.
+		// Separator spellings: the structured key space admits '-', '.' and
+		// '@' where the .env convention uses '_', so "api-key=..." /
+		// "api.key: ..." / "api@key=..." must mask like their underscore
+		// forms (IsKey normalizes the same way). The colon and bare-key lists
+		// derive from this one, so the variants propagate automatically.
 		if strings.Contains(lower, "_") {
 			out = append(out, strings.ReplaceAll(lower, "_", "-")+"=")
+			out = append(out, strings.ReplaceAll(lower, "_", ".")+"=")
+			out = append(out, strings.ReplaceAll(lower, "_", "@")+"=")
 		}
 	}
 	return out
@@ -186,21 +201,32 @@ func buildSanitizeBareKeys() []string {
 // SECURITY (SEC-006): short patterns in wordAnchoredPatterns (AUTH, PAN, PWD,
 // USERNAME) are matched only at identifier boundaries, so ordinary words that
 // embed them (AUTHOR, COMPANY, MONKEY, …) are no longer misclassified as
-// sensitive; all other patterns still match as substrings.
+// sensitive; all other patterns still match as substrings. A trailing digit
+// run closed by end-of-string or a separator (PASS1, AUTH2) counts as a
+// boundary so legacy numbered spellings still classify.
 func IsKey(key string) bool {
 	if len(key) == 0 {
 		return false
 	}
 
-	// Structured-format keys admit '-' while Patterns are '_'-compound, so
-	// classify the hyphen spelling through the underscore one: api-key /
-	// public-key / credit-card detect exactly like api_key / public_key /
-	// credit_card instead of slipping past every compound pattern. '-' is
-	// not a word byte (see isWordByte), so identifier-boundary matching is
-	// unaffected by the rewrite; the one allocation applies only to keys
-	// that actually contain a hyphen.
-	if strings.IndexByte(key, '-') >= 0 {
-		key = strings.ReplaceAll(key, "-", "_")
+	// Structured-format keys admit '-', '.' and '@' while Patterns are
+	// '_'-compound, so classify the separator spellings through the underscore
+	// one: api-key / api.key / api@key / public-key / credit-card detect
+	// exactly like api_key / public_key / credit_card instead of slipping past
+	// every compound pattern. '-' / '.' / '@' are not word bytes (see
+	// isWordByte), so identifier-boundary matching is unaffected by the
+	// rewrite; the one allocation applies only to keys that actually contain
+	// one of the separators. Over-masking an ordinary dotted key that happens
+	// to embed a sensitive compound (the stated best-effort policy) is the
+	// safe direction.
+	if strings.ContainsAny(key, "-.@") {
+		b := []byte(key)
+		for i, c := range b {
+			if c == '-' || c == '.' || c == '@' {
+				b[i] = '_'
+			}
+		}
+		key = string(b)
 	}
 
 	// Check each pattern using zero-allocation case-insensitive matching.
@@ -249,10 +275,16 @@ func containsWordIgnoreCase(s, pattern string) bool {
 		if i > 0 && isWordByte(s[i-1]) {
 			continue
 		}
-		// Following byte must be an identifier boundary.
+		// Following byte must be an identifier boundary. A trailing DIGIT run
+		// closed by end-of-string or a separator also counts: PASS1 / PWD1 /
+		// AUTH2 / USERNAME1 are classic legacy key spellings, and the plain
+		// word-byte rule rejected them while separator forms (PWD_1) matched.
+		// A digit run followed by another LETTER ("PASS1D") stays rejected.
 		end := i + patternLen
 		if end < sLen && isWordByte(s[end]) {
-			continue
+			if !endsWithDigitRun(s, end) {
+				continue
+			}
 		}
 		// Case-insensitive ASCII comparison over the window.
 		match := true
@@ -275,6 +307,18 @@ func containsWordIgnoreCase(s, pattern string) bool {
 		}
 	}
 	return false
+}
+
+// endsWithDigitRun reports whether s[off:] starts with a run of ASCII digits
+// that extends to end-of-string or is closed by a non-identifier byte — the
+// right-side boundary rule that lets word-anchored sensitive tokens match
+// digit-suffixed spellings (PASS1, AUTH2).
+func endsWithDigitRun(s string, off int) bool {
+	i := off
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	return i >= len(s) || !isWordByte(s[i])
 }
 
 // containsIgnoreCase checks if s contains pattern (case-insensitive, ASCII only).
@@ -424,6 +468,17 @@ func SanitizeForLog(s string) string {
 		return s
 	}
 
+	// Multi-pattern prefilter (multi_pattern.go): one DFA pass decides
+	// whether ANY pattern can occur in s. When none can — the common case
+	// for prose lines and ordinary values — both scan loops below are
+	// provably no-ops and the masked output is exactly the sanitized input.
+	// The DFA is an exact prefilter: false negatives would skip real
+	// masking, so its equivalence to the indexFoldASCII scans is pinned by
+	// TestACPatternPossibleMatchesBruteForce.
+	if !acPatternPossible(s) {
+		return removeControlChars(s)
+	}
+
 	// Find all replacements needed (pattern end position -> mask position)
 	// Use a slice of structs to avoid map allocation for small number of matches
 	type replacement struct {
@@ -473,13 +528,15 @@ func SanitizeForLog(s string) string {
 	}
 
 	// Whitespace-separated key/separator layouts ("password : hunter2",
-	// "secret = y"): the contiguous patterns above cannot match them, and
-	// this is exactly the shape rejected .env lines carry into the audit
-	// stream (the parser's no-separator path logs the raw line). A bare-key
-	// match masks only when [ \t]* then '=' or ':' completes the pair, so
-	// prose that merely mentions a sensitive word stays visible. Overlap
-	// with the contiguous pass's regions is harmless: the application loop
-	// skips replacements that start inside an already-masked region.
+	// "secret = y"), plus digit/identifier-suffixed key spellings
+	// ("password1=hunter2"): the contiguous patterns above cannot match
+	// either shape, and the latter is exactly how rejected .env lines carry
+	// secrets into the audit stream (the parser's no-separator path logs the
+	// raw line). A bare-key match masks only when the token's identifier
+	// continuation (if any) is followed by [ \t]* then '=' or ':', so prose
+	// that merely mentions a sensitive word stays visible. Overlap with the
+	// contiguous pass's regions is harmless: the application loop skips
+	// replacements that start inside an already-masked region.
 	for _, key := range sanitizeBareKeys {
 		searchStart := 0
 
@@ -489,7 +546,19 @@ func SanitizeForLog(s string) string {
 				break
 			}
 
+			// Identifier continuation between token and separator: the
+			// classification channel (IsKey) flags PASSWORD1 / API_KEY2 /
+			// SECRET-1 as sensitive, but the old scan required the separator
+			// to sit IMMEDIATELY after the token, so any intervening byte —
+			// "password1=hunter2" — defeated the mask while the same key in
+			// the audit stream was masked. Skipping [A-Za-z0-9_-] before the
+			// whitespace/separator check closes the gap; a space or other
+			// non-identifier byte stops the skip, so prose like "the password
+			// used" still stays visible.
 			valueStart := idx + len(key)
+			for valueStart < len(s) && (isWordByte(s[valueStart]) || s[valueStart] == '-' || s[valueStart] == '_') {
+				valueStart++
+			}
 			for valueStart < len(s) && (s[valueStart] == ' ' || s[valueStart] == '\t') {
 				valueStart++
 			}
@@ -618,27 +687,107 @@ func isMaskWordByte(c byte) bool {
 		c == '_' || c == '-' || c == '.'
 }
 
-// removeControlChars removes control characters except newline and tab.
-func removeControlChars(s string) string {
-	// Fast path: check if any control characters exist
+// Control-byte keep masks for stripControlChars: which bytes below 0x20 a
+// sanitizer keeps. DEL (0x7F) is never kept — the prior pair of sanitizers
+// disagreed on exactly that byte (the audit key sanitizer stripped it, the
+// string-output sanitizer passed it through into error content), a real
+// drift a single implementation prevents.
+const (
+	keepCtlLF  byte = 1 << iota
+	keepCtlTab
+	keepCtlCR
+)
+
+// stripControlChars removes the control bytes s carries beyond the keep
+// mask — DEL (0x7F) is always removed — and reports whether anything was
+// removed. maxOut bounds the emitted length (0 = uncapped), so a huge
+// attacker-chosen string cannot be copied whole just to be truncated
+// downstream. Shared by the string-output sanitizer (removeControlChars,
+// feeding error content) and the audit trail's key sanitizer
+// (SanitizeKeyForLog) so their byte policies cannot drift again. The
+// validator-side control-byte checks (internal/validator.go's value table,
+// path_validator.go's path check) deliberately do NOT share this scanner:
+// they REJECT input on different policies on the hot validation path
+// instead of sanitizing output.
+func stripControlChars(s string, keep byte, maxOut int) (string, bool) {
 	hasControl := false
 	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 && s[i] != '\n' && s[i] != '\t' {
+		c := s[i]
+		if c == 0x7F {
+			hasControl = true
+			break
+		}
+		if c < 0x20 {
+			switch c {
+			case '\n':
+				if keep&keepCtlLF != 0 {
+					continue
+				}
+			case '\t':
+				if keep&keepCtlTab != 0 {
+					continue
+				}
+			case '\r':
+				if keep&keepCtlCR != 0 {
+					continue
+				}
+			}
 			hasControl = true
 			break
 		}
 	}
 	if !hasControl {
-		return s
+		// Over-length input is "changed" too even with no control byte: the
+		// audit key sanitizer caps attacker-chosen keys unconditionally, so
+		// maxOut must truncate here as well, not only on the strip path.
+		if maxOut > 0 && len(s) > maxOut {
+			return s[:maxOut], true
+		}
+		return s, false
 	}
 
-	// Slow path: remove control characters
-	var result strings.Builder
-	result.Grow(len(s))
-	for i := 0; i < len(s); i++ {
-		if s[i] >= 0x20 || s[i] == '\n' || s[i] == '\t' {
-			result.WriteByte(s[i])
-		}
+	growHint := len(s)
+	if maxOut > 0 && growHint > maxOut {
+		growHint = maxOut
 	}
-	return result.String()
+	var b strings.Builder
+	b.Grow(growHint)
+	for i := 0; i < len(s); i++ {
+		if maxOut > 0 && b.Len() >= maxOut {
+			break
+		}
+		c := s[i]
+		if c == 0x7F {
+			continue
+		}
+		if c < 0x20 {
+			switch c {
+			case '\n':
+				if keep&keepCtlLF != 0 {
+					b.WriteByte(c)
+				}
+			case '\t':
+				if keep&keepCtlTab != 0 {
+					b.WriteByte(c)
+				}
+			case '\r':
+				if keep&keepCtlCR != 0 {
+					b.WriteByte(c)
+				}
+			}
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String(), true
+}
+
+// removeControlChars removes control characters except newline and tab.
+// DEL (0x7F) is removed too: the error-content surfaces this feeds
+// (ParseError.Content, ValidationError.Value) must not pass through the
+// byte the audit trail's key sanitizer strips — the old keep was the drift
+// that made one sanitizer's output unsafe where the other's was clean.
+func removeControlChars(s string) string {
+	cleaned, _ := stripControlChars(s, keepCtlLF|keepCtlTab, 0)
+	return cleaned
 }

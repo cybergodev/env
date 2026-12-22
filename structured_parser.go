@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -242,6 +244,36 @@ type keyPolicyValidator interface {
 	ValidateKeyPolicy(key string) error
 }
 
+// safeRejectedKey renders a REJECTED key for the caller-readable
+// ValidationError.Value. Mask FIRST (on the original, so newline-separated
+// sensitive spans classify correctly), then sanitize before it reaches the
+// audit event or the error struct (SEC-007's key counterpart: a raw newline
+// here forges subsequent records in text logs, CWE-117). MaskSensitiveInString
+// keeps the same selective-masking convention the .env side uses for Value
+// fields; ordinary keys stay visible. Called only on validation failure — an
+// eager call in validateResult's loop cost ~60% of JSON/YAML parse CPU on
+// well-formed documents (SanitizeForLog scans ~190 patterns per key).
+func safeRejectedKey(key string) string {
+	return internal.SanitizeKeyForLog(MaskSensitiveInString(key))
+}
+
+// canonicalVariablesError rewrites the flatteners' in-flight entry-limit
+// error (the ErrMaxVariables sentinel raised before the map is fully built,
+// see internal.FlattenYAML/FlattenJSON MaxEntries) into the same
+// *ValidationError the post-flatten MaxVariables check raises. The in-flight
+// bound is a memory optimization, not a new contract — callers must not be
+// able to tell which pass rejected an oversized document.
+func (c *structuredParserConfig) canonicalVariablesError(err error) error {
+	if err != nil && errors.Is(err, internal.ErrMaxVariables) {
+		return &ValidationError{
+			Field:   "variables",
+			Rule:    "max_variables",
+			Message: fmt.Sprintf("exceeded maximum of %d variables", c.config.MaxVariables),
+		}
+	}
+	return err
+}
+
 // validateResult validates parsed key-value pairs from structured files (JSON/YAML).
 func (c *structuredParserConfig) validateResult(result map[string]string, format string) error {
 	if len(result) > c.config.MaxVariables {
@@ -259,14 +291,20 @@ func (c *structuredParserConfig) validateResult(result map[string]string, format
 	// LD_PRELOAD and have it applied to the process environment.
 	policy, hasPolicy := c.validator.(keyPolicyValidator)
 
-	for key, val := range result {
+	// Sorted iteration: with several offending keys the REPORTED error used
+	// to alternate across runs (map iteration order), the same nondeterminism
+	// the marshal writers eliminated by validating in sorted order. The parse
+	// fails either way; the sorted order only stabilizes which key is named.
+	keys := slices.Sorted(maps.Keys(result))
+	for _, key := range keys {
+		val := result[key]
 		// Enforce MaxKeyLength for structured formats, consistent with the
 		// .env parser's ValidateKey which checks length first.
 		if len(key) > c.config.MaxKeyLength {
 			_ = c.auditor.LogError(internal.ActionParse, key, "key exceeds maximum length")
 			return &ValidationError{
 				Field:   "key",
-				Value:   MaskSensitiveInString(key),
+				Value:   safeRejectedKey(key),
 				Rule:    "max_length",
 				Message: "key exceeds maximum length",
 			}
@@ -275,9 +313,24 @@ func (c *structuredParserConfig) validateResult(result map[string]string, format
 			_ = c.auditor.LogError(internal.ActionParse, key, "key does not match "+format+" key pattern")
 			return &ValidationError{
 				Field:   "key",
-				Value:   MaskSensitiveInString(key),
+				Value:   safeRejectedKey(key),
 				Rule:    "pattern",
 				Message: "key does not match required pattern",
+			}
+		}
+		// Custom KeyPattern parity: the .env parser validates every key
+		// against cfg.KeyPattern, but the structured formats' built-in
+		// IsValidJSONKey gate knows nothing of it. Without this check a
+		// namespace restriction the operator configured as a security feature
+		// was silently ignored for JSON/YAML files — bypassable by renaming
+		// the same content to a different extension.
+		if c.config.KeyPattern != nil && !c.config.KeyPattern.MatchString(key) {
+			_ = c.auditor.LogError(internal.ActionParse, key, "key does not match the configured key pattern")
+			return &ValidationError{
+				Field:   "key",
+				Value:   safeRejectedKey(key),
+				Rule:    "pattern",
+				Message: "key does not match the configured key pattern",
 			}
 		}
 		if hasPolicy {

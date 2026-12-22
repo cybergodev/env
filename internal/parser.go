@@ -20,6 +20,15 @@ type LineParserConfig struct {
 	// to know whether a double-quoted "\$" must survive as "$$" for the
 	// later expansion pass (see parseDoubleQuotedBytes).
 	ExpandVariables bool
+	// AuditEnabled mirrors the root Config flag: the no-separator audit event
+	// masks the whole line (~190-pattern scan plus a line copy) BEFORE the
+	// auditor call, and arguments are evaluated even when the auditor then
+	// drops the event. With the flag false the masked string is skipped
+	// entirely. The built-in wiring passes Config.AuditEnabled, which is the
+	// auditor's construction-time state; an auditor enabled out-of-band would
+	// lose this one event's detail, so custom parsers must keep the two in
+	// sync (see parseLineBytes).
+	AuditEnabled bool
 }
 
 // LineParser handles parsing of individual lines.
@@ -68,6 +77,8 @@ func hasNonSpace(line []byte) bool {
 
 // ParseLineBytes parses a single line from a byte slice and returns the key and value.
 // This version avoids string allocation by working directly with bytes.
+// Test-only wrapper: the parse path uses ParseLineBytesQuote, which
+// additionally reports single-quoted provenance for the expansion pass.
 func (p *LineParser) ParseLineBytes(line []byte) (string, string, error) {
 	key, value, _, err := p.parseLineBytes(line)
 	return key, value, err
@@ -84,7 +95,7 @@ func (p *LineParser) ParseLineBytesQuote(line []byte) (string, string, bool, err
 // parseLineBytes is the shared line-parsing core behind ParseLineBytes and
 // ParseLineBytesQuote.
 func (p *LineParser) parseLineBytes(line []byte) (string, string, bool, error) {
-	// Fast path for empty or very short lines
+	// Fast path for empty lines
 	if len(line) == 0 {
 		return "", "", false, nil
 	}
@@ -123,8 +134,11 @@ func (p *LineParser) parseLineBytes(line []byte) (string, string, bool, error) {
 		// A non-blank line without a separator is dropped by contract
 		// (empty key, caller skips it). Audit the drop so a typo like a
 		// missing '=' is observable when auditing is enabled — the line
-		// content goes through MaskInString, never in raw form.
-		if hasNonSpace(line) {
+		// content goes through MaskInString, never in raw form. The masked
+		// string is only built when auditing is enabled: it costs a line
+		// copy plus a ~190-pattern scan, and the disabled auditor would
+		// discard the event anyway.
+		if hasNonSpace(line) && p.config.AuditEnabled {
 			_ = p.auditor.LogError(ActionParse, "", "no separator, line skipped: "+MaskInString(string(line)))
 		}
 		return "", "", false, nil // No assignment on this line
@@ -173,6 +187,7 @@ func (p *LineParser) parseLineBytes(line []byte) (string, string, bool, error) {
 
 // ParseValueBytes parses a value from a byte slice handling quotes and escapes.
 // This version avoids string allocation until the final result.
+// Test-only wrapper: the parse path uses the unexported parseValueBytes.
 func (p *LineParser) ParseValueBytes(value []byte) (string, error) {
 	s, _, err := p.parseValueBytes(value)
 	return s, err
@@ -233,9 +248,25 @@ func (p *LineParser) parseValueBytes(value []byte) (string, bool, error) {
 		return s, false, err
 	}
 
-	// Handle YAML-style values if enabled
+	// Handle YAML-style values if enabled. The type probe runs on the
+	// comment-stripped value so KEY=null # note classifies exactly like
+	// KEY=null (""), not as the literal "null # note" — previously only the
+	// unquoted path below stripped comments, so a trailing comment changed
+	// the stored type of null/~/bool/number values.
 	if p.config.AllowYamlSyntax {
-		if unquoted, ok := TryParseYamlValueBytes(value); ok {
+		yamlVal := value
+		for i := 0; i < len(yamlVal)-1; i++ {
+			if (yamlVal[i] == ' ' || yamlVal[i] == '\t') && yamlVal[i+1] == '#' {
+				yamlVal = yamlVal[:i]
+				break
+			}
+		}
+		// Re-trim the tail the cut may have left ("null   # c").
+		t := len(yamlVal)
+		for t > 0 && (yamlVal[t-1] == ' ' || yamlVal[t-1] == '\t') {
+			t--
+		}
+		if unquoted, ok := TryParseYamlValueBytes(yamlVal[:t]); ok {
 			return unquoted, false, nil
 		}
 	}
@@ -411,25 +442,48 @@ func parseDoubleQuotedBytes(value []byte, keepDollarEscape bool) (string, error)
 }
 
 // findClosingQuote returns the index of the quote character that closes the
-// quoted value opening at value[0], or -1 when unterminated. Double-quoted
-// content skips \<char> escape pairs; in single-quoted content a doubled
-// quote (”) is a folded literal, so only a quote NOT followed by another
-// closes (the historical last-byte-is-a-quote check mis-parsed pathological
-// inputs such as "'a'b'" as a'b).
+// quoted value opening at value[0], or -1 when unterminated. Dispatches to
+// the quote-specific scan: double-quoted content skips \<char> escape pairs;
+// single-quoted content folds a doubled quote (”) into a literal, so only a
+// quote NOT followed by another closes (the historical last-byte-is-a-quote
+// check mis-parsed pathological inputs such as "'a'b'" as a'b). The split
+// keeps the per-byte escape comparison out of the single-quote loop and the
+// doubled-quote check out of the double-quote loop — the common path
+// carries one comparison per byte instead of two.
 func findClosingQuote(value []byte, quote byte) int {
+	if quote == '"' {
+		return findClosingDoubleQuote(value)
+	}
+	return findClosingSingleQuote(value)
+}
+
+// findClosingDoubleQuote is findClosingQuote for the '"' case.
+// Precondition: value[0] == '"'.
+func findClosingDoubleQuote(value []byte) int {
 	for i := 1; i < len(value); i++ {
-		c := value[i]
-		if quote == '"' && c == '\\' {
+		if value[i] == '\\' {
 			i++ // skip the escaped character
 			continue
 		}
-		if c == quote {
-			if quote == '\'' && i+1 < len(value) && value[i+1] == '\'' {
-				i++ // doubled quote folds to a literal quote; skip both
-				continue
-			}
+		if value[i] == '"' {
 			return i
 		}
+	}
+	return -1
+}
+
+// findClosingSingleQuote is findClosingQuote for the '\” case.
+// Precondition: value[0] == '\”.
+func findClosingSingleQuote(value []byte) int {
+	for i := 1; i < len(value); i++ {
+		if value[i] != '\'' {
+			continue
+		}
+		if i+1 < len(value) && value[i+1] == '\'' {
+			i++ // doubled quote folds to a literal quote; skip both
+			continue
+		}
+		return i
 	}
 	return -1
 }

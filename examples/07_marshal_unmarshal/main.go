@@ -90,8 +90,14 @@ func demonstrateFormats() {
 		"DB_HOST":  "localhost",
 	}
 
-	jsonStr, _ := env.Marshal(data, env.FormatJSON)
-	yamlStr, _ := env.Marshal(data, env.FormatYAML)
+	jsonStr, err := env.Marshal(data, env.FormatJSON)
+	if err != nil {
+		log.Fatal(err)
+	}
+	yamlStr, err := env.Marshal(data, env.FormatYAML)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	fmt.Printf("  JSON:\n%s", jsonStr)
 	fmt.Printf("  YAML:\n%s", yamlStr)

@@ -73,6 +73,13 @@ type decodedFlattenOpts struct {
 	numberAsString bool
 	delim          string
 	indexFmt       string
+	// maxEntries bounds the flattened result's entry count in flight (see the
+	// check in flattenDecoded). 0 disables the check — only for callers that
+	// pre-bounded the result another way.
+	maxEntries int
+	// mkLimitErr builds the format's entry-limit error; required whenever
+	// maxEntries > 0.
+	mkLimitErr func(path string, limit int) error
 }
 
 // formatFloatLeaf renders a NumberAsString float leaf: whole numbers as
@@ -81,7 +88,15 @@ type decodedFlattenOpts struct {
 // formats cannot drift — keeping the render rules in one place is the reason
 // this shared walker exists.
 func formatFloatLeaf(num float64) string {
-	if num == float64(int64(num)) {
+	// The int64 conversion is guarded by float64's exact-integer range:
+	// outside [-2^63, 2^63) the float→int conversion is implementation
+	// defined per the Go spec, and on amd64 the INT64_MIN wrapping made a
+	// literal like 9223372036854775807 (decoded to 2^63) MISS the whole-
+	// number shortcut while arm64's saturating conversion hit it — the same
+	// config rendered differently per platform. The explicit range check
+	// keeps one behavior everywhere: in-range values convert exactly;
+	// out-of-range ones always take the FormatFloat path.
+	if num >= -9223372036854775808.0 && num < 9223372036854775808.0 && num == float64(int64(num)) {
 		return strconv.FormatInt(int64(num), 10)
 	}
 	return strconv.FormatFloat(num, 'f', -1, 64)
@@ -113,6 +128,19 @@ func flattenDecoded(value interface{}, prefix string, opts decodedFlattenOpts, r
 
 	if depth >= opts.maxDepth {
 		return mkErr(prefix, opts.maxDepth)
+	}
+
+	// SECURITY: in-flight entry bound. Each flattened leaf key is rebuilt from
+	// its full ancestor prefix, so a document with one huge root key and many
+	// children amplified ~1300× its input size into transient heap BEFORE the
+	// caller's post-flatten MaxVariables check could reject it (CWE-400).
+	// Checking at every recursive entry bounds the overshoot to one leaf: the
+	// store that crosses the limit belongs to a call that already passed the
+	// check, and every subsequently entered call fails fast. Callers wire
+	// maxEntries from Config.MaxVariables; the Flatten* entry points normalize
+	// a zero value to HardMaxVariables.
+	if opts.maxEntries > 0 && len(result) >= opts.maxEntries {
+		return opts.mkLimitErr(prefix, opts.maxEntries)
 	}
 
 	switch v := value.(type) {

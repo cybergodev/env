@@ -15,7 +15,6 @@ import (
 // Coverage map for this file:
 //   - TestYAMLParser_Structure: every parse-pipeline shape (table-driven,
 //     through the public ParseYAML API).
-//   - TestParseYAML / TestParseYAML_Complex: the real entry point.
 //   - TestYAMLParser_TokenLevelBranches and the direct-construction tests
 //     below: defensive branches the lexer never emits.
 //
@@ -194,15 +193,6 @@ func TestYAMLParser_Structure(t *testing.T) {
 					t.Errorf("key.sub = %v, want scalar \"v\"", got)
 				}
 			},
-		},
-		{
-			// Document semantics (GEN-001): a second '---' document used to
-			// be silently dropped — the load reported success while holding
-			// a fraction of the file. Multi-document streams now fail
-			// loudly; load one document per file.
-			name:    "second document errors",
-			input:   "a: 1\n---\nb: 2",
-			wantErr: true,
 		},
 		{
 			// parseDocument/parseNestedValue use depth >= maxDepth, so
@@ -498,8 +488,7 @@ func TestYAMLParser_Structure(t *testing.T) {
 // ============================================================================
 
 // (The trivial single-pair ParseYAML smoke test was removed: "key: value"
-// through the full pipeline is pinned by TestYAMLParser_Structure, and
-// ParseYAML's own integration behavior by TestParseYAML_Complex below.)
+// through the full pipeline is pinned by TestYAMLParser_Structure.)
 
 // TestParseYAML_RootSequenceErrors pins the root-sequence rejection: a
 // document starting with "- " previously fell through parseMap's
@@ -612,80 +601,6 @@ func TestParseYAML_IndentedCommentKeepsSiblings(t *testing.T) {
 	defer ReleaseValue(value)
 	if value.Map["b"] == nil || value.Map["b"].Scalar != "2" {
 		t.Errorf("b = %v, want 2 (a comment line must not end the mapping)", value.Map["b"])
-	}
-}
-
-func TestParseYAML_Complex(t *testing.T) {
-	data := []byte(`
-app:
-  name: myapp
-  version: "1.0.0"
-database:
-  host: localhost
-  port: 5432
-  credentials:
-    username: admin
-    password: secret
-features:
-  - auth
-  - logging
-  - cache
-`)
-
-	result, err := ParseYAML(data, 10)
-	if err != nil {
-		t.Fatalf("ParseYAML() error = %v", err)
-	}
-
-	// The parser preserves key case verbatim — uppercasing happens only in
-	// the flattener's buildFlatKey (flatten_keys.go), never in the lexer
-	// or parser — so the tree keeps the document's lowercase keys.
-	app := result.Map["app"]
-	if app == nil {
-		t.Fatalf("expected 'app' key, got keys: %v", iyValueKeys(result.Map))
-	}
-	name := app.Map["name"]
-	if name == nil || name.Scalar != "myapp" {
-		t.Errorf("app.name = %v, want %q", name, "myapp")
-	}
-	version := app.Map["version"]
-	if version == nil || version.Scalar != "1.0.0" {
-		t.Errorf("app.version = %v, want %q", version, "1.0.0")
-	}
-
-	db := result.Map["database"]
-	if db == nil {
-		t.Fatalf("expected 'database' key, got keys: %v", iyValueKeys(result.Map))
-	}
-	host := db.Map["host"]
-	if host == nil || host.Scalar != "localhost" {
-		t.Errorf("database.host = %v, want %q", host, "localhost")
-	}
-	creds := db.Map["credentials"]
-	if creds == nil {
-		t.Fatalf("expected database.credentials key, got keys: %v", iyValueKeys(db.Map))
-	}
-	username := creds.Map["username"]
-	if username == nil || username.Scalar != "admin" {
-		t.Errorf("database.credentials.username = %v, want %q", username, "admin")
-	}
-	password := creds.Map["password"]
-	if password == nil || password.Scalar != "secret" {
-		t.Errorf("database.credentials.password = %v, want %q", password, "secret")
-	}
-
-	features := result.Map["features"]
-	if features == nil || features.Type != ValueTypeArray {
-		t.Fatalf("expected 'features' array, got %v", features)
-	}
-	wantFeatures := []string{"auth", "logging", "cache"}
-	if len(features.Array) != len(wantFeatures) {
-		t.Fatalf("features length = %d, want %d", len(features.Array), len(wantFeatures))
-	}
-	for i, want := range wantFeatures {
-		if got := features.Array[i].Scalar; got != want {
-			t.Errorf("features[%d] = %q, want %q", i, got, want)
-		}
 	}
 }
 
@@ -1122,15 +1037,7 @@ func TestYAMLParser_BlockScalars(t *testing.T) {
 			"v: |-2\n   a\n", " a"},
 		{"block under a nested key",
 			"top:\n  cert: |\n    line1\n    line2\n  sibling: v\n", "line1\nline2\n"},
-		{"crlf line endings",
-			"cert: |\r\n  a\r\n  b\r\n", "a\nb\n"},
-		{"crlf blank line inside the block is content",
-			// A "\r\n" line must classify as blank, not as an indent-0
-			// terminator: certificates commonly contain blank lines and
-			// Windows files CRLF line endings.
-			"cert: |\r\n  a\r\n\r\n  b\r\n", "a\n\nb\n"},
-		{"crlf whitespace-only line is content",
-			"cert: |\r\n  a\r\n      \r\n  b\r\n", "a\n\nb\n"},
+		// CR/CRLF line-ending rows live in TestYAMLParser_CRLineEndings.
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1215,34 +1122,35 @@ func TestYAMLParser_ParseNestedValueIndentEntry(t *testing.T) {
 	}
 }
 
-// TestNewArrayValue_PooledReuse pins the pool-reuse branch: a pooled Value
-// carrying a non-nil Array is reset via truncation, not reallocation.
-func TestNewArrayValue_PooledReuse(t *testing.T) {
-	valuePool.Put(&Value{Array: []*Value{NewScalarValue("stale", 1, 1)}})
+// TestContainerValuePooledReuse pins the pool-reuse branch for both container
+// kinds: a pooled Value carrying a non-nil Array is reset via truncation, and
+// one carrying a non-nil Map (only reachable via a seeded pool entry —
+// ReleaseValue nils Map before returning values) is reused with its stale
+// entries cleared.
+func TestContainerValuePooledReuse(t *testing.T) {
+	t.Run("array drops stale elements", func(t *testing.T) {
+		valuePool.Put(&Value{Array: []*Value{NewScalarValue("stale", 1, 1)}})
 
-	v := NewArrayValue(1, 1)
-	if v.Type != ValueTypeArray {
-		t.Fatalf("NewArrayValue() type = %v, want ValueTypeArray", v.Type)
-	}
-	if len(v.Array) != 0 {
-		t.Errorf("reused Array length = %d, want 0 (stale elements must be dropped)", len(v.Array))
-	}
-}
+		v := NewArrayValue(1, 1)
+		if v.Type != ValueTypeArray {
+			t.Fatalf("NewArrayValue() type = %v, want ValueTypeArray", v.Type)
+		}
+		if len(v.Array) != 0 {
+			t.Errorf("reused Array length = %d, want 0 (stale elements must be dropped)", len(v.Array))
+		}
+	})
 
-// TestNewMapValue_PooledReuse is the map counterpart of the array test
-// above: a pooled Value that still carries a non-nil Map (only reachable
-// via a seeded pool entry — ReleaseValue nils Map before returning values)
-// must be reused with its stale entries cleared.
-func TestNewMapValue_PooledReuse(t *testing.T) {
-	valuePool.Put(&Value{Map: map[string]*Value{"stale": NewScalarValue("stale", 1, 1)}})
+	t.Run("map clears stale entries", func(t *testing.T) {
+		valuePool.Put(&Value{Map: map[string]*Value{"stale": NewScalarValue("stale", 1, 1)}})
 
-	v := NewMapValue(1, 1)
-	if v.Type != ValueTypeMap {
-		t.Fatalf("NewMapValue() type = %v, want ValueTypeMap", v.Type)
-	}
-	if len(v.Map) != 0 {
-		t.Errorf("reused Map length = %d, want 0 (stale entries must be cleared)", len(v.Map))
-	}
+		v := NewMapValue(1, 1)
+		if v.Type != ValueTypeMap {
+			t.Fatalf("NewMapValue() type = %v, want ValueTypeMap", v.Type)
+		}
+		if len(v.Map) != 0 {
+			t.Errorf("reused Map length = %d, want 0 (stale entries must be cleared)", len(v.Map))
+		}
+	})
 }
 
 // ============================================================================
@@ -1256,84 +1164,95 @@ func TestNewMapValue_PooledReuse(t *testing.T) {
 // silently dropped every sibling after its dedent — including the whole tail
 // of the document. All of these must error now.
 func TestYAMLParser_InlineScalarThenDeeperLineRejected(t *testing.T) {
-	inputs := []string{
-		"defaults: d\n  host: x\nlast: v\n",     // anchor-less typo shape: tail was silently dropped
-		"defaults: \"v\"\n  host: x\nlast: v\n", // quoted inline scalar, same shape
-		"a: 1\n  b: 2\n",                        // minimal scalar-then-indent
-		"list:\n  - a\n    b: 1\n",              // scalar sequence item then deeper mapping line
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{"anchor-less typo shape drops its tail", "defaults: d\n  host: x\nlast: v\n"},
+		{"quoted inline scalar, same shape", "defaults: \"v\"\n  host: x\nlast: v\n"},
+		{"minimal scalar-then-indent", "a: 1\n  b: 2\n"},
+		{"scalar sequence item then deeper mapping line", "list:\n  - a\n    b: 1\n"},
 	}
-	for _, input := range inputs {
-		_, err := ParseYAMLWithPolicy([]byte(input), 10, DuplicateKeyInherit)
-		if err == nil {
-			t.Errorf("ParseYAML(%q) = nil error, want nesting error (was a silent hoist/truncation)", input)
-		}
-	}
-}
-
-// TestYAMLParser_ValidNestingStillAccepted covers the shapes the indent
-// guards must keep accepting: sequence-item maps whose keys sit deeper than
-// the dash but level with each other, the deeper-dash lenient path, and
-// comment lines after inline values (they emit no Indent token).
-func TestYAMLParser_ValidNestingStillAccepted(t *testing.T) {
-	root, err := ParseYAML([]byte("items:\n- name: x\n  port: 1\nlast: v\n"), 10)
-	if err != nil {
-		t.Fatalf("ParseYAML() error = %v", err)
-	}
-	items := root.Map["items"]
-	if items == nil || items.Type != ValueTypeArray || len(items.Array) != 1 ||
-		items.Array[0].Map["port"] == nil {
-		t.Fatalf("items = %v, want one item map with name and port", items)
-	}
-	if root.Map["last"] == nil || root.Map["last"].Scalar != "v" {
-		t.Errorf("last = %v, want v (sibling after the sequence must survive)", root.Map["last"])
-	}
-
-	root, err = ParseYAML([]byte("services:\n  - name: web\n    ports:\n      - 80\n      - 443\n"), 10)
-	if err != nil {
-		t.Fatalf("ParseYAML() error = %v", err)
-	}
-	svc := root.Map["services"]
-	if svc == nil || svc.Type != ValueTypeArray || len(svc.Array) != 1 {
-		t.Fatalf("services = %v, want one service", svc)
-	}
-	ports := svc.Array[0].Map["ports"]
-	if ports == nil || ports.Type != ValueTypeArray || len(ports.Array) != 2 {
-		t.Errorf("ports = %v, want [80 443]", ports)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ParseYAMLWithPolicy([]byte(tt.input), 10, DuplicateKeyInherit)
+			if err == nil {
+				t.Errorf("ParseYAML(%q) = nil error, want nesting error (was a silent hoist/truncation)", tt.input)
+			}
+		})
 	}
 }
 
 // TestYAMLParser_ZeroIndentAndSameIndentSequences pins the sequence-as-value
 // layouts that previously failed with "sequence item not allowed in mapping
 // context": the dash at the key's own column (zero-indent form) and at a
-// nested key's deeper column.
+// nested key's deeper column, sequences of maps (the k8s-manifest shape,
+// keys deeper than the dash but level with each other), and a sibling key
+// after the sequence (the indent guards must not swallow it).
 func TestYAMLParser_ZeroIndentAndSameIndentSequences(t *testing.T) {
-	root, err := ParseYAML([]byte("list:\n- a\n- b\n"), 10)
-	if err != nil {
-		t.Fatalf("zero-indent sequence: ParseYAML() error = %v", err)
+	tests := []struct {
+		name  string
+		input string
+		check func(t *testing.T, root *Value)
+	}{
+		{
+			name:  "zero-indent scalar sequence",
+			input: "list:\n- a\n- b\n",
+			check: func(t *testing.T, root *Value) {
+				list := root.Map["list"]
+				if list == nil || list.Type != ValueTypeArray || len(list.Array) != 2 ||
+					list.Array[0].Scalar != "a" || list.Array[1].Scalar != "b" {
+					t.Fatalf("list = %v, want [a b]", list)
+				}
+			},
+		},
+		{
+			name:  "same-indent sequence under a nested key",
+			input: "outer:\n  m:\n  - a\n  - b\n",
+			check: func(t *testing.T, root *Value) {
+				m := root.Map["outer"]
+				if m == nil || m.Map["m"] == nil || len(m.Map["m"].Array) != 2 {
+					t.Fatalf("outer.m = %v, want [a b]", m)
+				}
+			},
+		},
+		{
+			name:  "zero-indent sequence of maps",
+			input: "items:\n- name: x\n  port: 1\n- name: y\n",
+			check: func(t *testing.T, root *Value) {
+				items := root.Map["items"]
+				if items == nil || len(items.Array) != 2 || items.Array[1].Map["name"] == nil {
+					t.Fatalf("items = %v, want two item maps", items)
+				}
+			},
+		},
+		{
+			// Absorbed from the former TestYAMLParser_ValidNestingStillAccepted:
+			// sequence-item maps keep their entries AND a sibling key after the
+			// dedent survives.
+			name:  "zero-indent map sequence with trailing sibling",
+			input: "items:\n- name: x\n  port: 1\nlast: v\n",
+			check: func(t *testing.T, root *Value) {
+				items := root.Map["items"]
+				if items == nil || items.Type != ValueTypeArray || len(items.Array) != 1 ||
+					items.Array[0].Map["port"] == nil {
+					t.Fatalf("items = %v, want one item map with name and port", items)
+				}
+				if root.Map["last"] == nil || root.Map["last"].Scalar != "v" {
+					t.Errorf("last = %v, want v (sibling after the sequence must survive)", root.Map["last"])
+				}
+			},
+		},
 	}
-	list := root.Map["list"]
-	if list == nil || list.Type != ValueTypeArray || len(list.Array) != 2 ||
-		list.Array[0].Scalar != "a" || list.Array[1].Scalar != "b" {
-		t.Fatalf("list = %v, want [a b]", list)
-	}
-
-	root, err = ParseYAML([]byte("outer:\n  m:\n  - a\n  - b\n"), 10)
-	if err != nil {
-		t.Fatalf("same-indent sequence under a nested key: ParseYAML() error = %v", err)
-	}
-	m := root.Map["outer"]
-	if m == nil || m.Map["m"] == nil || len(m.Map["m"].Array) != 2 {
-		t.Fatalf("outer.m = %v, want [a b]", m)
-	}
-
-	// Sequence of maps in the zero-indent form (the k8s-manifest shape).
-	root, err = ParseYAML([]byte("items:\n- name: x\n  port: 1\n- name: y\n"), 10)
-	if err != nil {
-		t.Fatalf("zero-indent sequence of maps: ParseYAML() error = %v", err)
-	}
-	items := root.Map["items"]
-	if items == nil || len(items.Array) != 2 || items.Array[1].Map["name"] == nil {
-		t.Fatalf("items = %v, want two item maps", items)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root, err := ParseYAML([]byte(tt.input), 10)
+			if err != nil {
+				t.Fatalf("ParseYAML(%q) error = %v", tt.input, err)
+			}
+			defer ReleaseValue(root)
+			tt.check(t, root)
+		})
 	}
 }
 
@@ -1477,12 +1396,14 @@ func TestYAMLParser_MultiDocPrescanBounded(t *testing.T) {
 	}
 }
 
-// TestYAMLParser_CRLineEndings pins lone-CR line termination through the
-// block scalar: the rest of the lexer (handleNewline, scanKey/scanValue)
-// treats a lone '\r' as a line break, but the block-scalar EOL scan only
-// stopped at '\n', so a CR-only file's later keys were silently swallowed
-// into the scalar body. CRLF inputs must keep counting one line per
-// terminator (no phantom blank per content line).
+// TestYAMLParser_CRLineEndings is the canonical line-terminator table for
+// block scalars. Lone-CR: the rest of the lexer (handleNewline, scanKey,
+// scanValue) treats a lone '\r' as a line break, but the block-scalar EOL
+// scan only stopped at '\n', so a CR-only file's later keys were silently
+// swallowed into the scalar body. CRLF inputs must keep counting one line
+// per terminator (no phantom blank per content line), and a "\r\n" blank or
+// whitespace-only line must classify as content, not as an indent-0
+// terminator (certificates commonly contain both; Windows files are CRLF).
 func TestYAMLParser_CRLineEndings(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -1492,6 +1413,8 @@ func TestYAMLParser_CRLineEndings(t *testing.T) {
 		{"CR-only block scalar", "a: |\r  hello\rb: 2\r", "hello\n"},
 		{"CRLF block scalar", "a: |\r\n  hello\r\n  world\r\nb: 2\r\n", "hello\nworld\n"},
 		{"LF block scalar", "a: |\n  hello\nb: 2\n", "hello\n"},
+		{"CRLF blank line inside the block is content", "a: |\r\n  hello\r\n\r\n  world\r\nb: 2\r\n", "hello\n\nworld\n"},
+		{"CRLF whitespace-only line is content", "a: |\r\n  hello\r\n      \r\n  world\r\nb: 2\r\n", "hello\n\nworld\n"},
 	}
 	for _, tt := range tests {
 		root, err := ParseYAMLWithPolicy([]byte(tt.input), 10, DuplicateKeyInherit)
@@ -1756,9 +1679,10 @@ func TestYAMLParser_TrailingIndentAtEOF(t *testing.T) {
 // TestYAMLParser_MultiDocStreamBoundaries pins stream-level boundaries that
 // the ParseDocuments matrix misses: a comment between document content and
 // its '---' boundary (nextDocument's comment skip), an array value ended by
-// '...' (parseArray's document-end break), a nested block holding only
-// comments (empty value, siblings survive), a comment leading into a deeper
-// nested map, and trailing separators after the last document.
+// '...' (parseArray's document-end break), and trailing separators after the
+// last document. (Comment-only nested blocks and comment lead-ins behind a
+// nested key are pinned canonically by TestYAMLParser_Structure; the four
+// dash/comment position shapes by TestParseYAML_CommentShapes.)
 func TestYAMLParser_MultiDocStreamBoundaries(t *testing.T) {
 	t.Run("comment between document and boundary", func(t *testing.T) {
 		values, err := ParseYAMLDocuments([]byte("a: 1\n# between docs\n---\nb: 2\n"), 10, DuplicateKeyInherit)
@@ -1794,32 +1718,6 @@ func TestYAMLParser_MultiDocStreamBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("nested block of only comments keeps empty value and siblings", func(t *testing.T) {
-		root, err := ParseYAMLWithPolicy([]byte("a:\n  # only a comment\nb: 2\n"), 10, DuplicateKeyInherit)
-		if err != nil {
-			t.Fatalf("ParseYAML() error = %v", err)
-		}
-		defer ReleaseValue(root)
-		if a := root.Map["a"]; a == nil || a.Type != ValueTypeScalar || a.Scalar != "" {
-			t.Errorf("a = %v, want an empty scalar (comment-only block)", a)
-		}
-		if root.Map["b"] == nil || root.Map["b"].Scalar != "2" {
-			t.Errorf("b = %v, want sibling 2 to survive the comment-only block", root.Map["b"])
-		}
-	})
-
-	t.Run("comment leading into deeper nested map", func(t *testing.T) {
-		root, err := ParseYAMLWithPolicy([]byte("a:\n  # lead-in comment\n  x: 1\n"), 10, DuplicateKeyInherit)
-		if err != nil {
-			t.Fatalf("ParseYAML() error = %v", err)
-		}
-		defer ReleaseValue(root)
-		nested := root.Map["a"]
-		if nested == nil || nested.Map["x"] == nil || nested.Map["x"].Scalar != "1" {
-			t.Errorf("a = %v, want nested map with x=1 behind the comment", nested)
-		}
-	})
-
 	t.Run("trailing separators after last document", func(t *testing.T) {
 		values, err := ParseYAMLDocuments([]byte("a: 1\n---\n...\n"), 10, DuplicateKeyInherit)
 		if err != nil {
@@ -1834,4 +1732,276 @@ func TestYAMLParser_MultiDocStreamBoundaries(t *testing.T) {
 			t.Fatalf("documents = %v, want exactly one document before the trailing separators", values)
 		}
 	})
+}
+
+// TestParseBoundaryBranches drives the epilogue/trailing-content branches the
+// shape tables miss: trailing comment lines after the root mapping, stray
+// content after a document root (both single-document and multi-document
+// entries), and the tokenizer-error path of ParseYAMLDocuments.
+func TestParseBoundaryBranches(t *testing.T) {
+	t.Run("trailing comment lines after the root", func(t *testing.T) {
+		root, err := ParseYAML([]byte("a: 1\n# trailing comment\n"), 16)
+		if err != nil {
+			t.Fatalf("ParseYAML(trailing comment) error = %v", err)
+		}
+		if root == nil || root.Type != ValueTypeMap || len(root.Map) != 1 {
+			t.Fatalf("root = %v, want a one-entry map", root)
+		}
+	})
+
+	t.Run("stray content after a single-document root is rejected", func(t *testing.T) {
+		_, err := ParseYAML([]byte("a: 1\nstray content\n"), 16)
+		if err == nil {
+			t.Fatal("ParseYAML(stray content) error = nil, want a loud rejection")
+		}
+	})
+
+	t.Run("stray content after a document root in a stream is rejected", func(t *testing.T) {
+		_, err := ParseYAMLDocuments([]byte("a: 1\nstray content\n"), 16, DuplicateKeyInherit)
+		if err == nil {
+			t.Fatal("ParseYAMLDocuments(stray content) error = nil, want a loud rejection")
+		}
+	})
+
+	t.Run("stray content after a sequence root in a stream is rejected", func(t *testing.T) {
+		// The sequence-root rejection fires before the stray line is
+		// classified; the row pins that a stray line after a sequence can
+		// never be silently swallowed either way.
+		_, err := ParseYAMLDocuments([]byte("- 1\n- 2\nstray content\n"), 16, DuplicateKeyInherit)
+		if err == nil {
+			t.Fatal("ParseYAMLDocuments(sequence + stray) error = nil, want a loud rejection")
+		}
+	})
+
+	t.Run("trailing comments between stream documents are skipped", func(t *testing.T) {
+		docs, err := ParseYAMLDocuments([]byte("a: 1\n# tail of doc one\n---\nb: 2\n"), 16, DuplicateKeyInherit)
+		if err != nil {
+			t.Fatalf("ParseYAMLDocuments(comment between docs) error = %v", err)
+		}
+		if len(docs) != 2 {
+			t.Fatalf("docs = %d, want 2 (comment lines must not split documents)", len(docs))
+		}
+	})
+
+	t.Run("tokenizer error surfaces from ParseYAMLDocuments", func(t *testing.T) {
+		_, err := ParseYAMLDocuments([]byte("a: 'unterminated\n"), 16, DuplicateKeyInherit)
+		if err == nil {
+			t.Fatal("ParseYAMLDocuments(unterminated quote) error = nil, want the lexer error")
+		}
+	})
+}
+
+// TestParseNestedValueBranches pins parseNestedValue's dispatch arms: EOF
+// right after a key yields an empty scalar, an indent token opens the nested
+// block, a comment block before content is skipped iteratively, and a nested
+// plain scalar renders through the TokenValue arm.
+func TestParseNestedValueBranches(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		wantPath string
+		want     string
+	}{
+		{"EOF right after a key", "parent:", "PARENT", ""},
+		{"nested block with comment first", "parent:\n  # note\n  child: 1\n", "PARENT_CHILD", "1"},
+		{"nested plain scalar", "parent:\n  plain scalar\n", "PARENT", "plain scalar"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root, err := ParseYAML([]byte(tt.input), 16)
+			if err != nil {
+				t.Fatalf("ParseYAML(%q) error = %v", tt.input, err)
+			}
+			flat, err := FlattenYAML(root, defaultFlattenCfg())
+			if err != nil {
+				t.Fatalf("FlattenYAML() error = %v", err)
+			}
+			if flat[tt.wantPath] != tt.want {
+				t.Errorf("flat[%s] = %q, want %q (flat=%v)", tt.wantPath, flat[tt.wantPath], tt.want, flat)
+			}
+		})
+	}
+}
+
+// ============================================================================
+// Root-indented documents (per-document root-column adoption) and trailing
+// comment key-scan tests
+// ============================================================================
+
+// flattenDoc flattens one parsed document for flat-key assertions.
+func flattenDoc(t *testing.T, v *Value) map[string]string {
+	t.Helper()
+	flat, err := FlattenYAML(v, defaultFlattenCfg())
+	if err != nil {
+		t.Fatalf("FlattenYAML() error = %v", err)
+	}
+	return flat
+}
+
+// TestParseYAML_RootIndentedDocuments pins per-document root-column adoption:
+// a uniformly indented document registers its own first content column as the
+// stack base, so a nested block may dedent back to the document's root column
+// (PyYAML and yaml.v3 accept all of these shapes). The base used to be
+// hardcoded to 0 while dispatch consumed the first line's indentation, so
+// every nested shape here failed the exact-match dedent rule.
+func TestParseYAML_RootIndentedDocuments(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		wantFlat map[string]string
+	}{
+		{
+			// c dedents back to the document's root column: a root-level
+			// sibling of a, not nested inside it.
+			name:     "root-indented nested map dedents to the root column",
+			input:    "  a:\n    b: 2\n  c: 3\n",
+			wantFlat: map[string]string{"A_B": "2", "C": "3"},
+		},
+		{
+			name:     "root-indented nested sequence",
+			input:    "  seq:\n    - x\n    - y\n  after: 1\n",
+			wantFlat: map[string]string{"SEQ_0": "x", "SEQ_1": "y", "AFTER": "1"},
+		},
+		{
+			name:     "deep root indent",
+			input:    "    a:\n        b: 1\n    c: 2\n",
+			wantFlat: map[string]string{"A_B": "1", "C": "2"},
+		},
+		{
+			// Blank and comment lines precede the first structural token and
+			// must not push levels or adopt a root column of their own.
+			name:     "blank and comment preamble before the root",
+			input:    "\n# lead\n  a:\n    b: 1\n  c: 2\n",
+			wantFlat: map[string]string{"A_B": "1", "C": "2"},
+		},
+		{
+			// No dedent before EOF: loads as before the fix.
+			name:     "flat root-indented document",
+			input:    "  a: 1\n  b: 2\n",
+			wantFlat: map[string]string{"A": "1", "B": "2"},
+		},
+		{
+			name:     "unindented document unchanged",
+			input:    "a:\n  b: 2\nc: 3\n",
+			wantFlat: map[string]string{"A_B": "2", "C": "3"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			value, err := ParseYAML([]byte(tt.input), 10)
+			if err != nil {
+				t.Fatalf("ParseYAML(%q) error = %v", tt.input, err)
+			}
+			defer ReleaseValue(value)
+			flat := flattenDoc(t, value)
+			for k, want := range tt.wantFlat {
+				if flat[k] != want {
+					t.Errorf("flat[%q] = %q, want %q (flat: %v)", k, flat[k], want, flat)
+				}
+			}
+		})
+	}
+}
+
+// TestParseYAML_MixedRootColumnsRejected pins the strictness the adoption fix
+// buys: once the root column is the document's real first content column, a
+// key DEDENTING BELOW it matches no level and fails the exact-match rule —
+// the same rejection PyYAML and yaml.v3 produce for inconsistent root
+// indentation.
+func TestParseYAML_MixedRootColumnsRejected(t *testing.T) {
+	_, err := ParseYAML([]byte(" a: 1\nb: 2\n"), 10)
+	if err == nil {
+		t.Fatal("mixed root columns accepted; want a loud dedent rejection")
+	}
+	if !strings.Contains(err.Error(), "enclosing indentation level") {
+		t.Errorf("error = %v, want the dedent guidance", err)
+	}
+}
+
+// TestParseYAMLDocuments_RootIndentedDocuments pins that root-column adoption
+// re-arms per document: a marker resets the stack, so each document's root
+// column is its own — not the previous document's and not a hardcoded 0.
+func TestParseYAMLDocuments_RootIndentedDocuments(t *testing.T) {
+	t.Run("second document root-indented and nested", func(t *testing.T) {
+		values, err := ParseYAMLDocuments([]byte("a: 1\n---\n  c:\n    d: 2\n  e: 3\n"), 10, DuplicateKeyInherit)
+		if err != nil {
+			t.Fatalf("ParseYAMLDocuments() error = %v", err)
+		}
+		defer func() {
+			for _, v := range values {
+				ReleaseValue(v)
+			}
+		}()
+		if len(values) != 2 {
+			t.Fatalf("document count = %d, want 2", len(values))
+		}
+		flat := flattenDoc(t, values[1])
+		if flat["C_D"] != "2" || flat["E"] != "3" {
+			t.Errorf("second document flat = %v, want C_D=2 E=3 (e is a root sibling of c)", flat)
+		}
+	})
+
+	t.Run("both documents root-indented", func(t *testing.T) {
+		values, err := ParseYAMLDocuments([]byte("  a: 1\n---\n  b: 2\n"), 10, DuplicateKeyInherit)
+		if err != nil {
+			t.Fatalf("ParseYAMLDocuments() error = %v", err)
+		}
+		defer func() {
+			for _, v := range values {
+				ReleaseValue(v)
+			}
+		}()
+		if len(values) != 2 {
+			t.Fatalf("document count = %d, want 2", len(values))
+		}
+		if flat := flattenDoc(t, values[0]); flat["A"] != "1" {
+			t.Errorf("first document flat = %v, want A=1", flat)
+		}
+		if flat := flattenDoc(t, values[1]); flat["B"] != "2" {
+			t.Errorf("second document flat = %v, want B=2", flat)
+		}
+	})
+
+	t.Run("inline content after the marker adopts its own column", func(t *testing.T) {
+		values, err := ParseYAMLDocuments([]byte("--- a: 1\n"), 10, DuplicateKeyInherit)
+		if err != nil {
+			t.Fatalf("ParseYAMLDocuments() error = %v", err)
+		}
+		defer func() {
+			for _, v := range values {
+				ReleaseValue(v)
+			}
+		}()
+		if len(values) != 1 {
+			t.Fatalf("document count = %d, want 1", len(values))
+		}
+		if flat := flattenDoc(t, values[0]); flat["A"] != "1" {
+			t.Errorf("document flat = %v, want A=1", flat)
+		}
+	})
+}
+
+// TestParseYAML_TrailingCommentColonRejected pins the trailing-comment key
+// scan: a ": " inside a trailing comment is not a key separator, so the line
+// fails loudly as a separator-less scalar — the same class of rejection a
+// plain comment-only line already produced — instead of silently storing an
+// empty-value key and dropping the comment.
+func TestParseYAML_TrailingCommentColonRejected(t *testing.T) {
+	_, err := ParseYAML([]byte("a #b: c\nd: 2\n"), 10)
+	if err == nil {
+		t.Fatal("colon inside a trailing comment accepted; the comment content was silently dropped")
+	}
+	if !strings.Contains(err.Error(), "not part of a mapping entry") {
+		t.Errorf("error = %v, want the mapping-entry guidance", err)
+	}
+	// A real separator before the comment keeps the line a key line.
+	value, err := ParseYAML([]byte("k: v # c: d\n"), 10)
+	if err != nil {
+		t.Fatalf("ParseYAML(real separator before comment) error = %v", err)
+	}
+	defer ReleaseValue(value)
+	if v := value.Map["k"]; v == nil || v.Scalar != "v" {
+		t.Errorf("k = %v, want scalar \"v\" (comment after the value must not truncate it)", v)
+	}
 }

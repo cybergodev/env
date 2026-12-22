@@ -20,7 +20,12 @@ import (
 //
 // Not safe for concurrent use, mirroring yaml.v3's Decoder contract: Decode
 // and Close must not be called concurrently (Close releases the stream's
-// pooled token buffers), and a Decode after Close reports io.EOF.
+// pooled token buffers), and a Decode after Close reports io.EOF. A Decode
+// after a PARSE-level stream error replays that error (fail-closed): the
+// stream cursor parks mid-region on a failed document, so re-parsing from it
+// would synthesize documents from text the pipeline already rejected. A
+// document that failed flatten/validation was fully consumed — the stream
+// continues from the next document, as before.
 //
 // Example:
 //
@@ -45,6 +50,14 @@ type YAMLDecoder struct {
 	stream  *internal.YAMLDocumentStream
 	factory *ComponentFactory
 	closed  bool
+	// failed latches the first non-EOF PARSE-level stream error. The stream's
+	// parse cursor parks mid-region on a failed document, so a subsequent
+	// Decode would re-parse the REMAINDER of the failed region and synthesize
+	// a "document" from text the pipeline already rejected — latching the
+	// failure makes every later Decode replay the same error instead.
+	// Flatten/validation failures are NOT latched: their document was fully
+	// consumed and the stream continues from the next one.
+	failed error
 }
 
 // NewYAMLDecoder consumes r under cfg's size limits and prepares the lazy
@@ -129,8 +142,14 @@ func (d *YAMLDecoder) Decode() (map[string]string, error) {
 	if d == nil || d.stream == nil {
 		return nil, io.EOF
 	}
+	if d.failed != nil {
+		return nil, d.failed
+	}
 	value, err := d.stream.Next()
 	if err != nil {
+		if err != io.EOF {
+			d.failed = err
+		}
 		return nil, err
 	}
 	if value == nil {
@@ -140,10 +159,15 @@ func (d *YAMLDecoder) Decode() (map[string]string, error) {
 
 	flat, err := internal.FlattenYAML(value, d.flatten)
 	if err != nil {
+		// Flatten/validation failures consumed the whole document (the value
+		// was fully parsed), so the stream may continue normally — NOT latched.
+		err = d.cfg.canonicalVariablesError(err)
 		_ = d.cfg.auditor.LogError(internal.ActionParse, "", "invalid YAML document: "+MaskSensitiveInString(err.Error()))
 		return nil, err
 	}
 	if err := d.cfg.validateResult(flat, "YAML"); err != nil {
+		// Same as above: the failed document was fully consumed; a later
+		// Decode continues from the next document.
 		return nil, err
 	}
 

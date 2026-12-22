@@ -32,6 +32,12 @@ type YAMLFlattenConfig struct {
 	// by the parser (ParseYAMLWithPolicy) before flattening. The zero value
 	// keeps the historical last-occurrence-wins behavior.
 	DuplicateKey DuplicateKeyPolicy
+	// MaxEntries bounds the flattened result's entry count IN FLIGHT — the
+	// flattener fails fast instead of building a map the caller's post-flatten
+	// MaxVariables check only then rejects (each leaf key carries its full
+	// ancestor prefix, so an unbounded flatten amplified input bytes ~1300×
+	// into transient heap; CWE-400). <=0 means HardMaxVariables.
+	MaxEntries int
 }
 
 // FlattenYAML converts a YAML Value tree to a flat map of string key-value pairs.
@@ -39,6 +45,12 @@ type YAMLFlattenConfig struct {
 func FlattenYAML(value *Value, cfg YAMLFlattenConfig) (map[string]string, error) {
 	if value == nil {
 		return make(map[string]string), nil
+	}
+
+	// In-flight entry bound: a zero config (direct internal callers, tests)
+	// falls back to the hard ceiling — fail closed, never unbounded.
+	if cfg.MaxEntries <= 0 {
+		cfg.MaxEntries = HardMaxVariables
 	}
 
 	// Estimate leaf count from the root map for pre-allocation
@@ -75,6 +87,13 @@ func flattenYAMLValue(value *Value, prefix string, cfg YAMLFlattenConfig, result
 			Path:    prefix,
 			Message: fmt.Sprintf("maximum nesting depth exceeded (%d)", cfg.MaxDepth),
 		}
+	}
+
+	// SECURITY: in-flight entry bound — see flattenDecoded's note in
+	// flatten_keys.go. The direct (non-inline-JSON) recursion enters here per
+	// map/array child, so the same one-leaf overshoot bound applies.
+	if cfg.MaxEntries > 0 && len(result) >= cfg.MaxEntries {
+		return yamlMaxEntriesError(prefix, cfg.MaxEntries)
 	}
 
 	if value == nil {
@@ -157,10 +176,10 @@ func flattenYAMLValue(value *Value, prefix string, cfg YAMLFlattenConfig, result
 func setFlatYAMLValue(result map[string]string, prefix, value string) error {
 	if _, exists := result[prefix]; exists {
 		return &YAMLError{
-			Path: prefix,
+			Path: MaskKey(prefix),
 			Message: fmt.Sprintf(
 				"flat-key collision on %q: two different source paths collapse to the same flattened key",
-				prefix),
+				MaskKey(prefix)),
 			Err: ErrDuplicateKey,
 		}
 	}
@@ -302,7 +321,7 @@ func flattenInlineJSON(jsonStr, prefix string, cfg YAMLFlattenConfig, result map
 	// The bytes are converted once: the same slice feeds the limit scan,
 	// json.Unmarshal and the duplicate-key pre-scan below.
 	b := []byte(jsonStr)
-	depthExceeded, nodesExceeded := scanJSONLimits(b, depth, cfg.MaxDepth, HardMaxJSONNodes)
+	depthExceeded, nodesExceeded, _, _ := scanJSONLimits(b, depth, cfg.MaxDepth, HardMaxJSONNodes)
 	if depthExceeded {
 		return &YAMLError{
 			Path:    prefix,
@@ -365,6 +384,8 @@ func flattenInlineJSON(jsonStr, prefix string, cfg YAMLFlattenConfig, result map
 		numberAsString: cfg.NumberAsString,
 		delim:          cfg.KeyDelimiter,
 		indexFmt:       cfg.ArrayIndexFormat,
+		maxEntries:     cfg.MaxEntries,
+		mkLimitErr:     yamlMaxEntriesError,
 	}, result, depth, setFlatYAMLValue, yamlDepthError, yamlUnsupportedError, yamlEmptyKeyError)
 }
 
@@ -383,6 +404,18 @@ func yamlDepthError(path string, maxDepth int) error {
 	return &YAMLError{
 		Path:    path,
 		Message: fmt.Sprintf("maximum nesting depth exceeded (%d)", maxDepth),
+	}
+}
+
+// yamlMaxEntriesError builds the in-flight entry-limit error for the YAML
+// flattener (see flattenDecoded's SECURITY note and yaml_flatten.go's
+// FlattenYAML normalization). ErrMaxVariables keeps errors.Is matching the
+// sentinel the post-flatten MaxVariables check raises.
+func yamlMaxEntriesError(path string, limit int) error {
+	return &YAMLError{
+		Path:    path,
+		Message: fmt.Sprintf("flattened result exceeds the maximum variable count (%d)", limit),
+		Err:     ErrMaxVariables,
 	}
 }
 

@@ -258,6 +258,15 @@ func TestExpansionErrorMessage(t *testing.T) {
 			wantSub: []string{"depth limit exceeded (0/0)", "chain: cycle detected"},
 			notSub:  []string{"key"},
 		},
+		{
+			// The ':=' budget error carries its message in Chain and involves
+			// no recursion: it must render as the limit message, never the
+			// meaningless "depth limit exceeded (0/0)" depth form.
+			name:    "assignment-limit kind renders the limit message",
+			err:     &ExpansionError{Kind: ExpansionAssignmentLimitKind, Chain: "':=' assignments exceed the variable limit (3)"},
+			wantSub: []string{"expansion error: ':=' assignments exceed the variable limit (3)"},
+			notSub:  []string{"depth limit exceeded"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -287,6 +296,7 @@ func TestExpansionError_Is(t *testing.T) {
 		{"depth error matches ErrExpansionDepth", &ExpansionError{Depth: 3, Limit: 2}, ErrExpansionDepth, true},
 		{"zero-value kind (depth/cycle) matches", &ExpansionError{Chain: "A -> B -> A"}, ErrExpansionDepth, true},
 		{"required-variable error does not match", &ExpansionError{Kind: ExpansionRequiredKind, Key: "VAR"}, ErrExpansionDepth, false},
+		{"assignment-limit error does not match", &ExpansionError{Kind: ExpansionAssignmentLimitKind, Chain: "':=' assignments exceed the variable limit (3)"}, ErrExpansionDepth, false},
 		{"does not match wrong target", &ExpansionError{Depth: 3, Limit: 2}, ErrInvalidValue, false},
 	}
 

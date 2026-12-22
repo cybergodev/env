@@ -192,6 +192,10 @@ func TestResolveBaseKeys(t *testing.T) {
 	}
 }
 
+// TestSplitAndTrimAt is the one table for SplitAndTrimAt (merged from the
+// lookup and keyutil copies): indexing/trimming plus the blank-segment
+// contract — empty and whitespace-only comma segments are skipped rather
+// than consuming an index.
 func TestSplitAndTrimAt(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -207,7 +211,11 @@ func TestSplitAndTrimAt(t *testing.T) {
 		{"negative index", "a,b", -1, "", false},
 		{"empty string", "", 0, "", false},
 		{"with whitespace", "  a  ,  b  ,  c  ", 1, "b", true},
+		{"inner segment whitespace trimmed", " x , y ", 1, "y", true},
 		{"skips empty parts", "a,,b,,,c", 1, "b", true},
+		{"whitespace-only segments are skipped", ",  ,a", 0, "a", true},
+		{"index counts only non-blank segments", ",  ,a", 1, "", false},
+		{"all segments blank", " , , ", 0, "", false},
 		{"single element", "only", 0, "only", true},
 		{"trailing comma", "a,b,", 1, "b", true},
 		{"leading comma", ",a,b", 0, "a", true},
@@ -445,6 +453,22 @@ func TestExtractNumericIndex(t *testing.T) {
 			wantIndex: -1,
 			wantOK:    false,
 		},
+		// Integer-overflow guards: digit strings past the 10-digit length cap,
+		// and values exceeding maxSafeIndex during accumulation.
+		{
+			name:      "eleven-digit index exceeds length cap",
+			path:      "KEY.12345678901",
+			wantBase:  "",
+			wantIndex: -1,
+			wantOK:    false,
+		},
+		{
+			name:      "ten digits above maxSafeIndex",
+			path:      "KEY.9999999999",
+			wantBase:  "",
+			wantIndex: -1,
+			wantOK:    false,
+		},
 		{
 			name:      "path without index",
 			path:      "database.host",
@@ -510,26 +534,5 @@ func TestResolvePath_HardMaxKeyLength(t *testing.T) {
 	}
 	if got := ResolvePath(strings.Repeat("A", HardMaxKeyLength+1)); got != nil {
 		t.Errorf("ResolvePath(overlong path) = %v, want nil", got)
-	}
-}
-
-// TestExtractNumericIndex_OverflowBranches covers the two integer-overflow
-// guards: digit strings longer than the 10-digit length cap, and values that
-// exceed maxSafeIndex during accumulation.
-func TestExtractNumericIndex_OverflowBranches(t *testing.T) {
-	tests := []struct {
-		name string
-		in   string
-	}{
-		{"eleven-digit index exceeds length cap", "KEY.12345678901"},
-		{"ten digits above maxSafeIndex", "KEY.9999999999"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			basePath, index, ok := ExtractNumericIndex(tt.in)
-			if ok || index != -1 || basePath != "" {
-				t.Errorf("ExtractNumericIndex(%q) = (%q, %d, %v), want (\"\", -1, false)", tt.in, basePath, index, ok)
-			}
-		})
 	}
 }

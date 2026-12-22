@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -98,6 +99,7 @@ func (p *parser) configure(cfg Config, factory *ComponentFactory) {
 		AllowExportPrefix: cfg.AllowExportPrefix,
 		AllowYamlSyntax:   cfg.AllowYamlSyntax,
 		ExpandVariables:   cfg.ExpandVariables,
+		AuditEnabled:      cfg.AuditEnabled,
 	}
 
 	// Create the LineParser with the adapter view of the validator
@@ -159,6 +161,19 @@ func (p *parser) Parse(r io.Reader, filename string) (map[string]string, error) 
 	// chunked) is below this, so the scanner never raises bufio.ErrTooLong
 	// before the SecureReader's own ErrLineTooLong/ErrFileTooLarge surface.
 	scannerBuf := getScannerBuffer()
+	// SECURITY: pre-size past the configured line ceiling when the default
+	// 64KB pool buffer would be exceeded. SecureReader delivers at most
+	// MaxLineLength+1 bytes of one line before failing it, but a line near
+	// the 64KB hard cap fills the default buffer first and forces
+	// bufio.Scanner to grow a fresh, untracked array holding the raw line
+	// content — bytes that then escape putScannerBuffer's clear-on-return
+	// regime (SEC-008 parity). MaxLineLength is validated to at most
+	// HardMaxLineLength, so the pre-size stays inside the
+	// MaxPooledScannerBufferSize pool gate; default configs (8KB lines)
+	// never reach this branch.
+	if minBuf := p.config.MaxLineLength + 2; minBuf > len(*scannerBuf) {
+		*scannerBuf = make([]byte, minBuf)
+	}
 	// Deferred as a closure so the byte count is read AFTER the scan loop:
 	// only the region the scanner actually dirtied gets cleared on pool
 	// return (see putScannerBuffer). Runs before ReleaseSecureReader (LIFO),
@@ -219,8 +234,14 @@ func (p *parser) Parse(r io.Reader, filename string) (map[string]string, error) 
 			continue // Comment line
 		}
 
-		// Parse the line using byte-slice version to minimize allocations
-		key, value, singleQuoted, err := p.lineParser.ParseLineBytesQuote(line)
+		// Parse the line using byte-slice version to minimize allocations.
+		// The TRIMMED slice is passed: parseLineBytes' export-prefix test
+		// requires 'export' at offset 0, so an indented "  export KEY=v"
+		// previously kept the leading spaces in the key ("export KEY") and
+		// failed the whole file, while unindented export lines and indented
+		// plain assignments both worked. parseValueBytes re-trims the value
+		// itself, so nothing else observes the difference.
+		key, value, singleQuoted, err := p.lineParser.ParseLineBytesQuote(line[start:end])
 		if err != nil {
 			parseErr = newParseError(filename, lineNum, key, err)
 			break
@@ -230,11 +251,16 @@ func (p *parser) Parse(r io.Reader, filename string) (map[string]string, error) 
 			continue
 		}
 
+		// One map probe serves both checks below (the max-variables ceiling
+		// and the duplicate policy) — the previous form probed result[key]
+		// twice per line.
+		_, exists := result[key]
+
 		// Check max variables — counting DISTINCT keys, matching the
 		// structured parsers' semantics: a duplicate line the policy would
 		// skip anyway previously tripped the limit at the exact boundary
 		// and failed the whole file.
-		if _, exists := result[key]; !exists && len(result) >= p.config.MaxVariables {
+		if !exists && len(result) >= p.config.MaxVariables {
 			_ = p.auditor.LogError(internal.ActionParse, "", "maximum variables exceeded")
 			parseErr = &ValidationError{
 				Field:   "variables",
@@ -247,7 +273,7 @@ func (p *parser) Parse(r io.Reader, filename string) (map[string]string, error) 
 		// Handle duplicates per the configured DuplicateKeyPolicy. Inherit
 		// (the default) keeps the historical behavior: skip when
 		// OverwriteExisting is false, overwrite when true.
-		if _, exists := result[key]; exists {
+		if exists {
 			if p.config.DuplicateKeyPolicy == DuplicateKeyError {
 				_ = p.auditor.LogError(internal.ActionParse, key, "duplicate key")
 				parseErr = newParseError(filename, lineNum, key, ErrDuplicateKey)
@@ -298,15 +324,30 @@ func (p *parser) Parse(r io.Reader, filename string) (map[string]string, error) 
 		return nil, parseErr
 	}
 
-	// Validate required keys (shared logic with structured parsers).
-	if err := validateRequiredKeys(p.validator, p.auditor, result); err != nil {
-		return nil, err
-	}
-
 	// Expand variables if enabled. Single-quoted values are passed through
 	// literally — expanding them silently corrupted secrets like
 	// PASSWORD='my$ecret' (the $ecret reference resolved to empty).
 	if p.config.ExpandVariables {
+		// Gate scan over the PRE-expansion values: (a) a ':=' operator — a
+		// write-back can only materialize when the source carries one (the
+		// common no-writeback document skips the post-expansion key check
+		// entirely); (b) a '$' — ExpandAll's own needsExpansion check uses the
+		// same test, so its result predicts whether expansion will run.
+		writeBackPossible := false
+		referencesPresent := false
+		for _, v := range result {
+			if strings.Contains(v, ":=") {
+				writeBackPossible = true
+			}
+			if strings.IndexByte(v, '$') != -1 {
+				referencesPresent = true
+			}
+			if writeBackPossible && referencesPresent {
+				break
+			}
+		}
+
+		preExpansion := result
 		expanded, err := p.lineParser.ExpandAll(result, singleQuotedKeys)
 		if err != nil {
 			// Wrap for file context in multi-file loads — every other
@@ -315,6 +356,67 @@ func (p *parser) Parse(r io.Reader, filename string) (map[string]string, error) 
 			return nil, newParseError(filename, 0, "", err)
 		}
 		result = expanded
+		// ':=' write-backs materialize as variables in the expanded map, so
+		// re-check the ceiling the line loop above enforced on SOURCE keys
+		// only — mirroring the structured parsers' post-flatten check, the
+		// final key count must honor MaxVariables (errors.Is matches
+		// ErrMaxVariables via the shared max_variables rule).
+		if len(result) > p.config.MaxVariables {
+			_ = p.auditor.LogError(internal.ActionParse, "", "maximum variables exceeded")
+			return nil, &ValidationError{
+				Field:   "variables",
+				Rule:    "max_variables",
+				Message: fmt.Sprintf("exceeded maximum of %d variables", p.config.MaxVariables),
+			}
+		}
+		// SECURITY: ':=' write-backs materialize NEW keys AFTER the per-line
+		// ValidateKey pass — BENIGN=${LD_PRELOAD:=evil} created a key the key
+		// policy never saw, and (with AutoApply) the value reached the real
+		// process environment. The expander checks only the key pattern, not
+		// max length or the allowed/forbidden policy. Validate every key that
+		// was not a source key with the full key rule; source keys are skipped
+		// (they already passed the identical check per line). Only runs when
+		// the gate above saw a ':=' — no write-back key can exist otherwise.
+		if writeBackPossible {
+			for key := range result {
+				if _, seen := preExpansion[key]; seen {
+					continue
+				}
+				if err := p.validator.ValidateKey(key); err != nil {
+					_ = p.auditor.LogError(internal.ActionParse, key, "expanded key rejected by validation")
+					return nil, newParseError(filename, 0, key, err)
+				}
+			}
+		}
+		// SECURITY: under the opt-in ExpansionFileThenProcess scope,
+		// references can resolve to RAW process-environment values that never
+		// passed ValidateValue — an OS variable carrying control bytes or
+		// invalid UTF-8 would enter the store verbatim and reach Apply. Under
+		// ExpansionFileOnly every expanded value is a composition of
+		// already-validated file text, so the pass is skipped (default path,
+		// zero cost). Unchanged values re-validate idempotently. A CUSTOM
+		// expander's output is covered too: its documented ownership covers
+		// scope and depth/length limits, not the value-content baseline.
+		if referencesPresent && p.config.ParsingConfig.ExpansionScope == ExpansionFileThenProcess {
+			for key, val := range result {
+				if err := p.validator.ValidateValue(val); err != nil {
+					_ = p.auditor.LogError(internal.ActionParse, key, "expanded value rejected by validation")
+					return nil, newParseError(filename, 0, key, err)
+				}
+			}
+		}
+	}
+
+	// Validate required keys (shared logic with structured parsers) on the
+	// FINAL map, after expansion: a '${VAR:=default}' write-back materializes
+	// VAR in the result, and a required key satisfied by a write-back must
+	// pass here exactly as it will in the loader's post-load Validate() —
+	// checking the pre-expansion map made the file-level and loader-level
+	// paths disagree on what counts as present. Mirrors the structured
+	// parsers, whose required check runs inside validateResult after
+	// flattening.
+	if err := validateRequiredKeys(p.validator, p.auditor, result); err != nil {
+		return nil, err
 	}
 
 	if auditEnabled {

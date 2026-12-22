@@ -1459,3 +1459,28 @@ func TestLookup_FastPathMatchesResolveKey(t *testing.T) {
 		}
 	}
 }
+
+// TestLoadWithConfig_ZeroConfigUsesDefaults pins the standard zero-value
+// contract on the third initializer: LoadWithConfig(Config{}) must behave
+// like LoadWithConfig(DefaultConfig()). The AutoApply force used to run
+// BEFORE the zero check, making the zero Config "partially set" and failing
+// validation on the zero limits with an unrelated ErrInvalidConfig.
+func TestLoadWithConfig_ZeroConfigUsesDefaults(t *testing.T) {
+	resetDefaultLoader()
+	defer resetDefaultLoader()
+
+	if err := LoadWithConfig(Config{}); err != nil {
+		t.Fatalf("LoadWithConfig(Config{}) error = %v, want nil (zero Config must mean DefaultConfig)", err)
+	}
+	if v := GetString("NO_SUCH_KEY_XYZ", "fallback"); v != "fallback" {
+		t.Errorf("GetString after zero-config init = %q, want %q", v, "fallback")
+	}
+
+	// A PARTIALLY-set Config is still rejected: non-zero detection means the
+	// defaults are NOT applied and the zero limits fail validation.
+	resetDefaultLoader()
+	partial := Config{LimitsConfig: LimitsConfig{MaxFileSize: 1024}}
+	if err := LoadWithConfig(partial); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("LoadWithConfig(partial) error = %v, want ErrInvalidConfig", err)
+	}
+}

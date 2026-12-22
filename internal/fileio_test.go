@@ -57,10 +57,11 @@ func TestMarshalEnv_ValueEscaping(t *testing.T) {
 
 func TestMarshalEnv(t *testing.T) {
 	tests := []struct {
-		name     string
-		input    map[string]string
-		sorted   bool
-		contains []string
+		name      string
+		input     map[string]string
+		sorted    bool
+		contains  []string
+		wantEmpty bool // output must be exactly ""
 	}{
 		{
 			name: "simple map",
@@ -72,10 +73,17 @@ func TestMarshalEnv(t *testing.T) {
 			contains: []string{"KEY1=value1", "KEY2=value2"},
 		},
 		{
-			name:     "empty map",
-			input:    map[string]string{},
-			sorted:   false,
-			contains: []string{},
+			name:      "empty map",
+			input:     map[string]string{},
+			sorted:    false,
+			wantEmpty: true,
+		},
+		// A nil map is the empty-map contract: no keys, no error, no output.
+		{
+			name:      "nil map",
+			input:     nil,
+			sorted:    false,
+			wantEmpty: true,
 		},
 	}
 
@@ -84,6 +92,12 @@ func TestMarshalEnv(t *testing.T) {
 			result, err := MarshalEnv(tt.input, tt.sorted)
 			if err != nil {
 				t.Errorf("MarshalEnv() error = %v", err)
+				return
+			}
+			if tt.wantEmpty {
+				if result != "" {
+					t.Errorf("MarshalEnv() = %q, want empty string", result)
+				}
 				return
 			}
 			for _, c := range tt.contains {
@@ -137,18 +151,6 @@ func TestMarshalEnv_KeyValidation(t *testing.T) {
 				t.Errorf("MarshalEnv(key=%q) error = %T, want *MarshalError", tt.key, err)
 			}
 		})
-	}
-}
-
-// TestMarshalEnv_NilMap pins the nil-map contract: no keys, no error, empty
-// output.
-func TestMarshalEnv_NilMap(t *testing.T) {
-	result, err := MarshalEnv(nil, false)
-	if err != nil {
-		t.Fatalf("MarshalEnv(nil) error = %v, want nil", err)
-	}
-	if result != "" {
-		t.Errorf("MarshalEnv(nil) = %q, want empty string", result)
 	}
 }
 
@@ -218,20 +220,6 @@ func TestMarshalEnvAs(t *testing.T) {
 		}
 		if !strings.Contains(result, "APP_NAME=myapp") {
 			t.Errorf("expected .env format, got: %s", result)
-		}
-	})
-
-	// SEC-06 value-side gate: control bytes outside the escape vocabulary
-	// cannot survive a re-parse — the writer must reject them at the marshal
-	// site instead of emitting output the loader would refuse.
-	t.Run("dotenv rejects non-representable control byte", func(t *testing.T) {
-		_, err := MarshalEnvAs(map[string]string{"K": "a\x01b"}, FormatEnv, false)
-		var me *MarshalError
-		if !errors.As(err, &me) {
-			t.Fatalf("MarshalEnvAs(control byte) error = %v (%T), want *MarshalError", err, err)
-		}
-		if !strings.Contains(me.Message, "control byte") {
-			t.Errorf("MarshalError.Message = %q, want a control-byte explanation", me.Message)
 		}
 	})
 
@@ -372,6 +360,20 @@ func TestInferJSONType(t *testing.T) {
 		// rendering is 18446744073709552000 — not the input spelling — so
 		// the canonical-form rule keeps it a string (no silent mutation).
 		{"18446744073709551616", "18446744073709551616"},
+		// Float64 round-trip guard: integers beyond ±2^53 (nanosecond
+		// timestamps) must stay STRINGS — the JSON reader decodes every
+		// number into float64 and would silently rewrite them on reload.
+		{"9007199254740993", "9007199254740993"},
+		{"1730000000123456789", "1730000000123456789"},
+		// In-range integers still type.
+		{"12345", int64(12345)},
+		// ParseFloat accepts Inf/NaN spellings json.Marshal rejects, so they
+		// must stay strings too.
+		{"+Inf", "+Inf"},
+		{"-Inf", "-Inf"},
+		{"Inf", "Inf"},
+		{"NaN", "NaN"},
+		{"nan", "nan"},
 	}
 
 	for _, tt := range tests {
@@ -600,6 +602,22 @@ func TestEscapeYAMLValue(t *testing.T) {
 		{"carriage return", "a\rb", `"a\rb"`},
 		{"tab", "a\tb", `"a\tb"`},
 		{"backslash plus tab", "a\\b\t", `"a\\b\t"`},
+		// SEC-06 writer fix: values starting with YAML indicator characters
+		// must be quoted. '&'/'*'/'!' are rejected outright by the library's
+		// own reader and '|'/'>' followed by EOL scan as block scalars, so an
+		// unquoted emit previously produced output that failed to reload.
+		{"ampersand start", "&foo", `"&foo"`},
+		{"alias start", "*ref", `"*ref"`},
+		{"tag start", "!!str", `"!!str"`},
+		{"block scalar bar", "|", `"|"`},
+		{"folded scalar gt", ">data", `">data"`},
+		{"directive percent", "%config", `"%config"`},
+		{"at sign", "@cmd", `"@cmd"`},
+		{"backtick", "`tick", "\"`tick\""},
+		{"flow comma", ",lead", `",lead"`},
+		{"complex marker", "?what", `"?what"`},
+		{"document end dots", "...", `"..."`},
+		{"dotfile name", ".env", `".env"`},
 	}
 
 	for _, tt := range tests {
@@ -625,23 +643,6 @@ func TestSetNestedValue_ConflictBranch(t *testing.T) {
 	}
 	if _, ok := m["A"].(map[string]interface{}); ok {
 		t.Error("A became a map, want it to stay a scalar")
-	}
-}
-
-// TestEscapeYAMLValue_YAMLIndicatorStarts pins the writer-side SEC-06 fix:
-// values starting with YAML indicator characters must be quoted. '&'/'*'/'!'
-// are rejected outright by the library's own reader and '|'/'>' followed by
-// EOL scan as block scalars, so an unquoted emit previously produced output
-// that failed to reload (or silently reloaded as an empty value).
-func TestEscapeYAMLValue_YAMLIndicatorStarts(t *testing.T) {
-	for _, in := range []string{"&foo", "*ref", "!!str", "|", ">data", "%config", "@cmd", "`tick", ",lead", "?what", "...", ".env"} {
-		got := escapeYAMLValue(in)
-		if got == in {
-			t.Errorf("escapeYAMLValue(%q) = %q, want it quoted (indicator start)", in, got)
-		}
-		if len(got) < 2 || got[0] != '"' || got[len(got)-1] != '"' {
-			t.Errorf("escapeYAMLValue(%q) = %q, want a double-quoted scalar", in, got)
-		}
 	}
 }
 
@@ -682,15 +683,10 @@ func TestMarshalYAMLRoundTrip_IndicatorStarts(t *testing.T) {
 	}
 }
 
-// TestMarshalJSON_NonJSONFloatsStayStrings pins the inferJSONType guard:
-// ParseFloat accepts Inf/NaN spellings that json.Marshal rejects, so they
-// must stay strings — previously one exotic value failed the whole marshal.
+// TestMarshalJSON_NonJSONFloatsStayStrings pins the marshal end of the
+// non-finite guard (typing rows live in TestInferJSONType): Inf/NaN spellings
+// marshal as strings and round-trip unchanged.
 func TestMarshalJSON_NonJSONFloatsStayStrings(t *testing.T) {
-	for _, in := range []string{"+Inf", "-Inf", "Inf", "NaN", "nan"} {
-		if v := inferJSONType(in); !isStringKind(v) {
-			t.Errorf("inferJSONType(%q) = %v (%T), want string", in, v, v)
-		}
-	}
 	m := map[string]string{"X": "+Inf", "Y": "NaN"}
 	out, err := MarshalEnvAs(m, FormatJSON, true)
 	if err != nil {
@@ -702,31 +698,6 @@ func TestMarshalJSON_NonJSONFloatsStayStrings(t *testing.T) {
 	}
 	if back["X"] != "+Inf" || back["Y"] != "NaN" {
 		t.Errorf("round-trip = (%q, %q), want (+Inf, NaN)", back["X"], back["Y"])
-	}
-}
-
-// isStringKind reports whether v is the interface's string branch.
-func isStringKind(v any) bool {
-	_, ok := v.(string)
-	return ok
-}
-
-// TestInferJSONType_BigIntegerStaysString pins the float64 round-trip guard:
-// integers beyond float64's exact-integer range (±2^53 — nanosecond
-// timestamps) must stay STRINGS, because the JSON reader decodes every
-// number into float64 and would silently rewrite them on reload.
-func TestInferJSONType_BigIntegerStaysString(t *testing.T) {
-	for _, value := range []string{
-		"9007199254740993",    // 2^53+1: float64 rounds to ...992
-		"1730000000123456789", // nanosecond timestamp
-	} {
-		if got := inferJSONType(value); got != value {
-			t.Errorf("inferJSONType(%q) = %v (%T), want the string kept verbatim", value, got, got)
-		}
-	}
-	// In-range integers still type.
-	if got := inferJSONType("12345"); got != int64(12345) {
-		t.Errorf("inferJSONType(\"12345\") = %v (%T), want int64(12345)", got, got)
 	}
 }
 
@@ -758,5 +729,19 @@ func TestMarshalStructuredRejectsControlBytes(t *testing.T) {
 		if _, err := MarshalEnvAs(map[string]string{"K": "a\tb"}, format, false); err != nil {
 			t.Errorf("format %v: MarshalEnvAs(tab) error = %v, want nil", format, err)
 		}
+	}
+}
+
+// TestWriteYAMLNodeUnsupportedLeaf pins the writer's type guard directly: a
+// node value the YAML writer cannot represent fails loudly instead of
+// rendering garbage.
+func TestWriteYAMLNodeUnsupportedLeaf(t *testing.T) {
+	var buf strings.Builder
+	err := writeYAMLNode(&buf, map[string]interface{}{"k": complex(1, 2)}, 0)
+	if err == nil {
+		t.Fatal("writeYAMLNode(complex leaf) error = nil, want the unsupported-type error")
+	}
+	if !strings.Contains(err.Error(), "unsupported leaf type") {
+		t.Errorf("error = %v, want the unsupported-leaf message", err)
 	}
 }

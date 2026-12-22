@@ -12,6 +12,30 @@ Instead, please report them via:
 - **Email**: cybergodev@gmail.com
 - **GitHub Security Advisory**: [Report a vulnerability](https://github.com/cybergodev/env/security/advisories/new)
 
+## Supported Versions
+
+Only the latest tagged release receives security patches. Consumers should
+pin a tagged version (`go get github.com/cybergodev/env@vX.Y.Z`) rather than
+a pseudo-version.
+
+| Version | Supported |
+|---------|-----------|
+| latest tag on `main` | ✅ |
+| older tags | ❌ (upgrade) |
+
+## Response & Disclosure Timeline
+
+| Stage | Target |
+|-------|--------|
+| Acknowledgement | within 5 business days |
+| Triage & severity assignment | within 10 business days |
+| Fix & coordinated release | within 30 days for High/Critical; next release otherwise |
+| Public disclosure | after the fix ships, credit to the reporter unless anonymity is requested |
+
+The library has **zero third-party dependencies** (stdlib only, verified by
+`go.mod`), so the third-party CVE surface is empty; stdlib exposure is
+tracked by CI (govulncheck).
+
 ---
 
 ## Security Features
@@ -22,7 +46,7 @@ This library is designed for **high-security environments** with the following b
 
 | Protection | Description |
 |------------|-------------|
-| **Key Pattern Validation** | `.env` parsing allows only `^[A-Za-z][A-Za-z0-9_]*$` by default; `Loader.Set()` accepts the wider structured-format key space (letters, digits, `_`, `@`, `-`, `.` — dotted keys are settable) unless a custom `KeyPattern` is configured |
+| **Key Pattern Validation** | `.env` parsing allows only `^[A-Za-z][A-Za-z0-9_]*$` by default; `Loader.Set()` accepts the wider structured-format key space (letters, digits, `_`, `@`, `-`, `.` — dotted keys are settable; pure-digit keys are rejected as ambiguous with array indices) unless a custom `KeyPattern` is configured. A custom `KeyPattern` applies to **every** format (`.env`, JSON, YAML) and `Set` — a namespace restriction cannot be bypassed by renaming a file's extension. Custom patterns must be anchored (`^...$`); construction rejects unanchored ones because an unanchored regexp matches substrings and would admit keys full of arbitrary characters |
 | **Value Content Validation** | Blocks null bytes and control characters (tab, newline, and carriage return are permitted) |
 | **Key Length Limits** | Default: 128 chars, Hard limit: 1024 chars |
 | **Value Length Limits** | Default: 8192 chars, Hard limit: 1MB |
@@ -35,6 +59,7 @@ This library is designed for **high-security environments** with the following b
 | **Line Length Limits** | Default: 8192 chars, Hard limit: 64KB |
 | **Variable Count Limits** | Default: 1000, Hard limit: 10,000 |
 | **Nesting Depth Limits (JSON/YAML)** | Default: 16 levels, Hard limit: 100 levels |
+| **Parse-Aggregate Hard Caps (SEC-02, CWE-400)** | Hard limits on YAML tokens (200,000) and JSON nodes (200,000): a size-legal file of tiny lines/objects is stopped mid-parse instead of amplifying the input ~50× in memory before the variable-count check runs |
 | **Format Detection** | Automatic detection by extension |
 
 ### Forbidden Keys
@@ -45,17 +70,20 @@ The following system-critical keys are blocked by default:
 # Dynamic linker / library preloading (Unix)
 PATH, LD_PRELOAD, LD_PRELOAD_32, LD_PRELOAD_64,
 LD_LIBRARY_PATH, LD_LIBRARY_PATH_32, LD_LIBRARY_PATH_64,
-LD_DEBUG, LD_AUDIT, DYLD_INSERT_LIBRARIES, DYLD_LIBRARY_PATH
+LD_DEBUG, LD_AUDIT, DYLD_INSERT_LIBRARIES, DYLD_LIBRARY_PATH,
+DYLD_FALLBACK_LIBRARY_PATH, DYLD_FRAMEWORK_PATH
 # Shell escape
-IFS, SHELL, ENV, BASH_ENV
+IFS, SHELL, ENV, BASH_ENV, ZDOTDIR
 # Language-specific injection
-PERL5OPT, PERL5LIB, PYTHONPATH, PYTHONSTARTUP, PYTHONINSPECT,
+PERL5OPT, PERL5LIB, PERL5DB, PYTHONPATH, PYTHONHOME, PYTHONSTARTUP, PYTHONINSPECT,
 RUBYLIB, RUBYOPT, GEM_PATH, GEM_HOME, NODE_PATH, NODE_OPTIONS
 # Runtime/VM code-execution option vectors
 RUSTFLAGS, JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS, _JAVA_OPTIONS,
 CLASSPATH, PS4, SHELLOPTS, BASHOPTS
 # Git config/proxy injection
-GIT_CONFIG_COUNT, GIT_PROXY_COMMAND
+GIT_CONFIG_COUNT, GIT_PROXY_COMMAND,
+GIT_SSH, GIT_SSH_COMMAND, GIT_CONFIG_PARAMETERS,
+GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, GIT_ALLOW_PROTOCOL
 # Windows-specific injection
 COMSPEC, PATHEXT, SYSTEMROOT, WINDIR
 ```
@@ -89,9 +117,19 @@ The lock and zeroing protect only the `SecureValue`'s internal `[]byte`:
   `ErrMemoryLockNotSupported` and, outside strict mode, the failure is
   silent: values are usable and unlocked. Check `IsMemoryLocked()` on the
   value, or `IsMemoryLockSupported()` for platform support, if locking is a
-  requirement.
+  requirement. In strict mode a lock failure returns an error alongside a
+  USABLE value — the error signals "not locked", it does not withhold the
+  secret; callers who need the lock as a hard requirement must treat the
+  error as fatal themselves instead of relying on the library to refuse
+  creation.
 - A window of unlocked memory exists between value creation and the lock
   call, and between unlock and zeroing on reset.
+- mlock/VirtualLock operate at PAGE granularity: a small secret shares the
+  locked page with unrelated same-size-class allocations, and unlock/zeroing
+  of one value can affect the page another value reports as locked —
+  `IsMemoryLocked()` can therefore over-report protection for small values.
+  Treat the lock as a defense-in-depth layer, not a guarantee for
+  page-straddling allocations.
 - mlock/VirtualLock do NOT prevent hibernation files or crash dumps from
   writing the memory to disk. On Unix, mlock requires the process's
   locked-memory limit (`ulimit -l` / `CAP_IPC_LOCK`) to be raised for large
@@ -109,11 +147,12 @@ The lock and zeroing protect only the `SecureValue`'s internal `[]byte`:
   beyond the scope that owns its release.
 
 **Masking side channel.** `SecureValue.Masked()` embeds a length —
-`[SECURE:<N> bytes]` — which leaks the length (and rotation) of the secret to
-anyone who can read the logs. Key masks and value masks are fixed tokens
-(`[MASKED]`) that reveal neither content nor length, per SEC-005. This is a
-deliberate debugging affordance; treat masked logs accordingly when the
-length of a SecureValue is itself sensitive.
+`[SECURE:<N> bytes]`, plus a lock-status suffix (` locked`, ` lock-failed` or
+` unlocked`) when memory locking is enabled — which leaks the length (and
+rotation) of the secret to anyone who can read the logs. Key masks and value
+masks are fixed tokens (`[MASKED]`) that reveal neither content nor length,
+per SEC-005. This is a deliberate debugging affordance; treat masked logs
+accordingly when the length of a SecureValue is itself sensitive.
 
 ### Variable Expansion Security
 
@@ -122,6 +161,9 @@ length of a SecureValue is itself sensitive.
 | **Depth Limiting** | Default: 5 levels, Hard limit: 20 levels |
 | **Cycle Detection** | Prevents infinite expansion loops |
 | **Key Validation** | Only valid keys are expanded |
+| **Write-back Policy** | A `${VAR:=default}` write-back materializes a NEW key — materialized keys re-run the full key rule (length, pattern, allowed/forbidden policy), so a write-back cannot smuggle a policy key past the per-line validation |
+| **Output Length Bound** | Expanded values are bounded mid-build (peak memory is O(depth × max value length), not exponential) |
+| **Loader Boundary** | Every loaded key set re-runs the allowed/forbidden policy at the loader, including keys returned by registered custom parsers. Note the boundary's scope: it is a POLICY check only — shape and length rules (key pattern, MaxKeyLength) are enforced by the parsers and by `Set`, not re-run here; a `ForceRegisterParser` override that returns malformed keys owns their validation (documented ownership transfer) |
 
 ### Expansion Scope
 
@@ -147,7 +189,7 @@ file(s) being loaded expand to the empty string instead of reading
 - All operations are **thread-safe**
 - Sharded storage design (32 shards) for reduced lock contention
 - Atomic operations for fast-path checks
-- 100+ race detection test runs pass
+- Full test suite passes under the race detector (`go test -race ./...`)
 
 ---
 
@@ -203,7 +245,9 @@ cfg.MaxValueLength = 1024
 ```go
 sv := env.GetSecure("API_KEY")
 if sv != nil {
-    // Safe for logging — Masked()/String() never expose the secret
+    // Safe for logging — Masked()/String() never expose the secret.
+    // With memory locking enabled the token gains a suffix:
+    // " locked" / " lock-failed" / " unlocked"
     log.Println(sv.Masked()) // [SECURE:32 bytes]
 
     // Access the plaintext value (handle with care — never log or persist it)
@@ -238,7 +282,7 @@ cfg := env.ProductionConfig()
 cfg.AuditEnabled = true
 
 // Use a file for audit output (recommended for production)
-auditFile, err := os.Create("/var/log/app/audit.json")
+auditFile, err := os.OpenFile("/var/log/app/audit.json", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) // 0600, not os.Create (0644)
 if err != nil {
     log.Fatalf("failed to create audit file: %v", err)
 }
@@ -318,35 +362,43 @@ Keys containing these patterns (case-insensitive) are automatically masked:
 
 ```
 # Authentication & Authorization
-PASSWORD, PASSWD, SECRET, TOKEN, AUTH, CREDENTIAL, PASSPHRASE, SESSION, COOKIE
+PASSWORD, PASSWD, PASS, PASSCODE, SECRET, TOKEN, AUTH, CREDENTIAL, PASSPHRASE, SESSION, COOKIE
 
 # API & Keys
-API_KEY, APIKEY, ACCESS_KEY, SECRET_KEY, PRIVATE_KEY, PUBLIC_KEY, KEYSTORE
+API_KEY, APIKEY, ACCESS_KEY, ACCESSKEY, SECRET_KEY, PRIVATE_KEY, PUBLIC_KEY, KEYSTORE
 
 # Encryption & Security
 PRIVATE, ENCRYPTION_KEY, ENCRYPT_KEY, DECRYPT_KEY, SIGNING_KEY, SIGN_KEY, VERIFY_KEY, CERT, SALT, NONCE
 
 # Financial & Personal (PII)
-SSN, SOCIAL_SECURITY, CREDIT_CARD, CARD_NUMBER, CVV, CVC, CCV, PAN
+SSN, SOCIAL_SECURITY, CREDIT_CARD, CREDITCARD, CARD_NUMBER, CARDNUMBER, CVV, CVC, CCV, PAN
 
 # Crypto & Blockchain
 MNEMONIC, SEED, RECOVERY, WALLET, PRIVATE_ADDRESS
 
 # Database & Infrastructure
-CONNECTION_STRING, CONN_STRING, DATABASE_URL, DB_PASSWORD, DSN
+CONNECTION_STRING, CONN_STRING, CONN_STR, CONNSTRING, DATABASE_URL, DB_PASSWORD, DSN
 
 # Password/PII spellings
 PWD, USERNAME
 
 # Cloud & Services
 AWS_SECRET, AZURE_KEY, GCP_KEY, SERVICE_ACCOUNT
+
+# HTTP auth headers
+AUTHORIZATION
 ```
 
 Matching is case-insensitive. Most patterns match as substrings — a key like
-`MY_API_KEY` matches because it contains `API_KEY`. Four short tokens are
-matched only at identifier boundaries to avoid over-masking ordinary words
-(`AUTH`, `PAN`, `PWD`, `USERNAME` — so `AUTHOR`, `COMPANY` and `MONKEY` are
-not flagged, while `DB_AUTH` and `MYSQL_PWD` still are).
+`MY_API_KEY` matches because it contains `API_KEY`. Separator spellings are
+normalized before matching: `api-key`, `api.key` and `api@key` classify
+exactly like `api_key` (the structured key space admits all four). Five short
+tokens are matched only at identifier boundaries to avoid over-masking
+ordinary words (`AUTH`, `PAN`, `PWD`, `PASS`, `USERNAME` — so `AUTHOR`,
+`COMPANY`, `MONKEY`, `COMPASS` and `BYPASS` are not flagged, while `DB_AUTH`,
+`MYSQL_PWD`, `DB_PASS` and the digit-suffixed legacy spellings `PASS1`,
+`PWD1`, `AUTH2` still are; a digit run followed by another letter, as in
+`PASS1D`, is not a boundary).
 
 ### Example
 
@@ -388,12 +440,15 @@ not flagged, while `DB_AUTH` and `MYSQL_PWD` still are).
 | Memory zeroing for sensitive data | Implemented for SecureValue's internal buffer (string copies from read APIs are NOT zeroable — see "Protection scope" above) |
 | Audit logging support | Implemented |
 | Thread-safe operations | Implemented |
-| Race condition prevention | Verified (100+ test runs) |
+| Race condition prevention | Verified (`go test -race ./...`) |
 | Sensitive data masking in logs/errors | Implemented |
 | Variable expansion cycle detection | Implemented |
 | Hard limits to prevent DoS | Implemented |
-| Flat-key collision rejection (nondeterministic resolution removed) | Implemented (always on, `ErrDuplicateKey`) |
-| Strict duplicate-key mode (`DuplicateKeyError`) | Implemented (opt-in) |
+| Flat-key collision rejection (nondeterministic resolution removed) | Implemented (always on, `ErrDuplicateKey`; the JSON flat fast path hands case-fold collisions — `{"a_b"}` vs `{"A_B"}` — to the same check) |
+| Strict duplicate-key mode (`DuplicateKeyError`) | Implemented (opt-in; duplicate/collision errors mask sensitive key names like every other error field) |
+| Root-shape gate (JSON) | Implemented — a bare scalar root (`"hello"`, `42`, `null`) is rejected instead of silently loading as an empty config |
+| YAML indentation integrity | Implemented — a dedent that matches no enclosing indentation level is rejected (same rule as yaml.v3/PyYAML); keys can no longer be silently re-parented into a namespace their visible structure excludes them from. Each document registers its real first-content column as the indentation base, so a uniformly indented document loads and inconsistent root columns are rejected; a `": "` inside a trailing comment is never a key separator (the line fails loudly instead of silently degrading to an empty-value key) |
+| YAML document markers | Known leniency, recorded by design: an indented `---`/`...` line (whitespace before the marker) still acts as a document marker; yaml.v3/PyYAML require column 0. Tightening would be a behavior change for multi-document streams |
 
 ---
 

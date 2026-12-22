@@ -3,6 +3,7 @@ package internal
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 )
@@ -848,5 +849,89 @@ func BenchmarkParseDoubleQuoted(b *testing.B) {
 				_, _ = parseDoubleQuotedBytes(input, false) // benchmark measures the call; result unused
 			}
 		})
+	}
+}
+
+// ============================================================================
+// Quoted-Scan A/B Benchmarks (same binary, drift-free)
+// ============================================================================
+
+// findClosingQuoteOld is the pre-split single-loop implementation, kept as
+// the A-side of the drift-free benchmark below.
+func findClosingQuoteOld(value []byte, quote byte) int {
+	for i := 1; i < len(value); i++ {
+		c := value[i]
+		if quote == '"' && c == '\\' {
+			i++ // skip the escaped character
+			continue
+		}
+		if c == quote {
+			if quote == '\'' && i+1 < len(value) && value[i+1] == '\'' {
+				i++ // doubled quote folds to a literal quote; skip both
+				continue
+			}
+			return i
+		}
+	}
+	return -1
+}
+
+// BenchmarkFindClosingQuoteAB compares the split quote-specific scans
+// against the original combined loop on one typical double-quoted value,
+// both compiled into the same binary so machine drift cannot bias the pair.
+func BenchmarkFindClosingQuoteAB(b *testing.B) {
+	value := []byte(`"value_500_with_some_longer_content_500"`)
+	single := []byte(`'value with spaces'`)
+	b.Run("split-double", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if findClosingQuote(value, '"') != len(value)-1 {
+				b.Fatal("no closing quote found")
+			}
+		}
+	})
+	b.Run("combined-double", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if findClosingQuoteOld(value, '"') != len(value)-1 {
+				b.Fatal("no closing quote found")
+			}
+		}
+	})
+	b.Run("split-single", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if findClosingQuote(single, '\'') != len(single)-1 {
+				b.Fatal("no closing quote found")
+			}
+		}
+	})
+	b.Run("combined-single", func(b *testing.B) {
+		for i := 0; i < b.N; i++ {
+			if findClosingQuoteOld(single, '\'') != len(single)-1 {
+				b.Fatal("no closing quote found")
+			}
+		}
+	})
+}
+
+// TestKeysToUpperFromSliceGuards pins the slice form's edge branches directly:
+// an empty key is skipped and the returned map uppercases the rest.
+func TestKeysToUpperFromSliceGuards(t *testing.T) {
+	got := KeysToUpperFromSlice([]string{"", "key_one", "Key.Two"})
+	want := map[string]bool{"KEY_ONE": true, "KEY.TWO": true}
+	if !maps.Equal(got, want) {
+		t.Errorf("KeysToUpperFromSlice() = %v, want %v", got, want)
+	}
+	if got := KeysToUpperFromSlice(nil); len(got) != 0 {
+		t.Errorf("KeysToUpperFromSlice(nil) = %v, want an empty map", got)
+	}
+}
+
+// TestFindClosingSingleQuoteBoundaries pins the quote-scan contract directly:
+// a closing quote returns its offset, an unterminated quote returns -1.
+func TestFindClosingSingleQuoteBoundaries(t *testing.T) {
+	if got := findClosingSingleQuote([]byte("'abc'")); got != 4 {
+		t.Errorf("findClosingSingleQuote('abc') = %d, want 4", got)
+	}
+	if got := findClosingSingleQuote([]byte("'abc")); got != -1 {
+		t.Errorf("findClosingSingleQuote(unterminated) = %d, want -1", got)
 	}
 }

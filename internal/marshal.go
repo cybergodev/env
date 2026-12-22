@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime/debug"
 	"strconv"
@@ -18,14 +19,18 @@ import (
 // Panic containment for struct-field (un)marshaler callbacks (SEC-003)
 // ============================================================================
 
-// The three safe* helpers mirror the root package's component wrappers (see
+// The safe* helpers below mirror the root package's component wrappers (see
 // recovering.go) and internal.safeHandlerLog: struct-field marshalers are
 // user-supplied code reached reflectively, and a panic in them surfaces as an
 // error from the public API (ParseInto, UnmarshalInto, Marshal, MarshalStruct)
 // instead of crashing the process. The stack is included so the user-code
 // fault stays debuggable.
 
-func panicError(component string, r any) error {
+// PanicError renders a recovered panic as an error: component name, panic
+// value, and stack. Shared by every internal user-callback containment
+// wrapper so the error format cannot drift between them; the root package
+// keeps its own unexported copy of the same shape.
+func PanicError(component string, r any) error {
 	return fmt.Errorf("%s panicked: %v\n%s", component, r, debug.Stack())
 }
 
@@ -33,7 +38,7 @@ func panicError(component string, r any) error {
 func safeMarshalText(m encoding.TextMarshaler) (data []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			data, err = nil, panicError("MarshalText callback", r)
+			data, err = nil, PanicError("MarshalText callback", r)
 		}
 	}()
 	return m.MarshalText()
@@ -43,7 +48,7 @@ func safeMarshalText(m encoding.TextMarshaler) (data []byte, err error) {
 func safeMarshalJSON(m json.Marshaler) (data []byte, err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			data, err = nil, panicError("MarshalJSON callback", r)
+			data, err = nil, PanicError("MarshalJSON callback", r)
 		}
 	}()
 	return m.MarshalJSON()
@@ -53,7 +58,7 @@ func safeMarshalJSON(m json.Marshaler) (data []byte, err error) {
 func safeUnmarshalText(u encoding.TextUnmarshaler, text []byte) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
-			err = panicError("UnmarshalText callback", r)
+			err = PanicError("UnmarshalText callback", r)
 		}
 	}()
 	return u.UnmarshalText(text)
@@ -186,12 +191,18 @@ const maxStructNestingDepth = 100
 
 // errStructDepthExceeded is returned when struct-reflection recursion
 // exceeds maxStructNestingDepth. The prefix (the flattened key path
-// accumulated at that depth) becomes the MarshalError Field, so a genuinely
-// too-deep acyclic struct is debuggable, not just cyclic ones.
+// accumulated at that depth) names the subtree, so a genuinely too-deep
+// acyclic struct is debuggable, not just cyclic ones.
+//
+// SECURITY (SEC-005): the prefix is a real key path — for a sensitive
+// subtree it names the secret's location in plain text, and it can run long
+// (one segment per nesting level). It is therefore masked like every other
+// externally visible key (DefaultMaskKey); callers needing the exact path
+// for debugging can reconstruct it from their own struct definition.
 func errStructDepthExceeded(prefix string) error {
-	field := prefix
-	if field == "" {
-		field = "value"
+	field := "value"
+	if prefix != "" {
+		field = DefaultMaskKey(prefix)
 	}
 	return &MarshalError{
 		Field:   field,
@@ -272,8 +283,9 @@ func marshalStruct(v interface{}, prefix string, depth int) (map[string]string, 
 				fieldErrs = append(fieldErrs, err)
 				continue
 			}
-			for k, v := range nested {
-				result[k] = v
+			if err := mergeStructKeys(result, nested, fieldType.Name); err != nil {
+				fieldErrs = append(fieldErrs, err)
+				continue
 			}
 			continue
 		}
@@ -287,8 +299,9 @@ func marshalStruct(v interface{}, prefix string, depth int) (map[string]string, 
 					fieldErrs = append(fieldErrs, err)
 					continue
 				}
-				for k, v := range nested {
-					result[k] = v
+				if err := mergeStructKeys(result, nested, fieldType.Name); err != nil {
+					fieldErrs = append(fieldErrs, err)
+					continue
 				}
 				continue
 			}
@@ -310,6 +323,14 @@ func marshalStruct(v interface{}, prefix string, depth int) (map[string]string, 
 		if info.omitempty && field.IsZero() {
 			continue
 		}
+		// Same collision gate as the nested merge below: a leaf field whose
+		// flattened key collides with an already-merged nested subtree (sibling
+		// A_B next to nested A) used to overwrite the loser silently.
+		if _, exists := result[key]; exists {
+			fieldErrs = append(fieldErrs, fmt.Errorf("field %s: flattened key %q collides with another field's key",
+				fieldType.Name, MaskKey(key)))
+			continue
+		}
 		result[key] = strVal
 	}
 
@@ -317,6 +338,24 @@ func marshalStruct(v interface{}, prefix string, depth int) (map[string]string, 
 		return nil, err
 	}
 	return result, nil
+}
+
+// mergeStructKeys merges a nested struct's flattened keys into result and
+// rejects flat-key collisions: a sibling `A_B` field (flat or tagged) next to
+// a nested `A` struct collapses both onto A_B, and plain map assignment
+// resolved the winner by field-declaration order with the losers vanishing
+// silently — the same nondeterministic-merge class the file flatteners reject
+// loudly via setFlatJSONValue/setFlatYAMLValue. Marshal now names the
+// colliding key and the owning field instead.
+func mergeStructKeys(result map[string]string, nested map[string]string, fieldName string) error {
+	for k, v := range nested {
+		if _, exists := result[k]; exists {
+			return fmt.Errorf("field %s: flattened key %q collides with another field's key",
+				fieldName, MaskKey(k))
+		}
+		result[k] = v
+	}
+	return nil
 }
 
 // StructInto populates a struct from environment variables.
@@ -735,10 +774,17 @@ func setFieldValue(field reflect.Value, value string) error {
 		// Parse at the field's bit width, mirroring the integer rule above:
 		// SetFloat silently converts like a C cast, so a value that fits
 		// float64 but overflows float32 ("1e39") would become +Inf instead
-		// of failing.
+		// of failing. ParseFloat's bitSize handles that finite overflow
+		// (ErrRange); the literal spellings "inf"/"NaN" parse WITHOUT an
+		// error and are rejected here instead — matching parseFloat64, so
+		// the struct path and GetFloat64 agree that a non-finite float is a
+		// malformed value.
 		f, err := strconv.ParseFloat(value, field.Type().Bits())
 		if err != nil {
 			return convError("float", err)
+		}
+		if math.IsInf(f, 0) || math.IsNaN(f) {
+			return convError("float", strconv.ErrRange)
 		}
 		field.SetFloat(f)
 	case reflect.Slice:
@@ -825,10 +871,14 @@ func setSliceValue(field reflect.Value, value string) error {
 			}
 			slice.Index(i).SetBool(b)
 		case reflect.Float32, reflect.Float64:
-			// Element bit width, same rationale as the scalar float branch.
+			// Element bit width, same rationale as the scalar float branch —
+			// including the non-finite literal rejection.
 			f, err := strconv.ParseFloat(part, field.Type().Elem().Bits())
 			if err != nil {
 				return convError("float", err)
+			}
+			if math.IsInf(f, 0) || math.IsNaN(f) {
+				return convError("float", strconv.ErrRange)
 			}
 			slice.Index(i).SetFloat(f)
 		default:

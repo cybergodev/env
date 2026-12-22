@@ -1,0 +1,33 @@
+name: Nightly Fuzz
+
+# Per-PR fuzzing (ci.yml) is 30s per target — enough to keep the corpus warm,
+# not enough to reach deep states. The nightly run gives each parser target
+# a sustained window; crashers found here land in testdata as seed-corpus
+# regressions for the per-PR runs.
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz (10m × 3 targets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Fuzz .env parser
+        run: go test -run=^$ -fuzz=FuzzParseEnv -fuzztime=10m .
+      - name: Fuzz JSON parser
+        run: go test -run=^$ -fuzz=FuzzParseJSON -fuzztime=10m .
+      - name: Fuzz YAML parser
+        run: go test -run=^$ -fuzz=FuzzParseYAML -fuzztime=10m .

@@ -105,8 +105,9 @@ type Parser struct {
 }
 
 // NewYAMLParser creates a new YAML parser with the DuplicateKeyInherit
-// policy (each format's historical duplicate-key behavior). Callers that
-// need an explicit policy use NewYAMLParserWithPolicy.
+// policy (each format's historical duplicate-key behavior). Test-only
+// convenience: production callers use NewYAMLParserWithPolicy (via
+// ParseYAMLWithPolicy / ParseYAMLDocuments / NewYAMLDocumentStream).
 func NewYAMLParser(tokens []Token, maxDepth int) *Parser {
 	return NewYAMLParserWithPolicy(tokens, maxDepth, DuplicateKeyInherit)
 }
@@ -497,7 +498,7 @@ func (p *Parser) parseMap(depth, expectedIndent int) (*Value, error) {
 				switch p.dupPolicy {
 				case DuplicateKeyError:
 					return nil, &YAMLError{
-						Path:    key,
+						Path:    MaskKey(key),
 						Line:    keyLine,
 						Message: "duplicate mapping key",
 						Err:     ErrDuplicateKey,
@@ -527,18 +528,21 @@ func (p *Parser) parseMap(depth, expectedIndent int) (*Value, error) {
 		} else {
 			// A line in mapping context that opened no mapping entry: a bare
 			// scalar line ("hello") or a fragment left after a value was
-			// terminated early. parseMap used to advance past it, so the data
-			// disappeared with no error while the load reported success and
-			// the audit trail recorded a clean parse — whereas the .env
-			// parser audits every separator-less line it drops. Fail loudly:
-			// a line that is not part of the mapping makes the document
-			// malformed, and silently loading a fraction of it is worse.
+			// terminated early — including a quoted value whose line carries
+			// no 'key: ' separator ("KEY=\"a: b\""), which the scanner
+			// classifies as a value line and truncates at the interior ": ".
+			// parseMap used to advance past it, so the data disappeared with
+			// no error while the load reported success and the audit trail
+			// recorded a clean parse — whereas the .env parser audits every
+			// separator-less line it drops. Fail loudly: a line that is not
+			// part of the mapping makes the document malformed, and silently
+			// loading a fraction of it is worse.
 			tok := p.current()
 			return nil, &YAMLError{
 				Line:   tok.Line,
 				Column: tok.Column,
 				Message: "line is not part of a mapping entry (expected 'key: value'); " +
-					"quote a value that is meant to be a bare scalar",
+					"a plain scalar containing ': ' is invalid YAML — provide a 'key: ' separator and quote the value",
 			}
 		}
 	}
@@ -897,6 +901,9 @@ func ReleaseValue(v *Value) {
 // ParseYAML parses YAML input and returns a Value tree.
 // The caller MUST call ReleaseValue on the returned tree when done
 // to return nodes to the pool and prevent memory growth.
+//
+// Test-only convenience: production callers use ParseYAMLWithPolicy (the
+// root package's parsers always pass an explicit policy).
 //
 // Duplicate mapping keys resolve to the last occurrence. The YAML
 // specification requires an error here; this parser is deliberately lenient

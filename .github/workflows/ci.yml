@@ -31,6 +31,67 @@ jobs:
       - name: Test with race detector
         run: go test -race -count=1 ./...
 
+      # The mlock norace failure-path tests are gated on `windows && !race` —
+      # a race-only Windows run never executes them. Run the internal package
+      # without -race on Windows so the gate is actually exercised in CI.
+      - name: Test without race (Windows-only gates)
+        if: matrix.os == 'windows-latest'
+        run: go test -count=1 ./internal
+
+  portability:
+    name: Cross-compile smoke (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          # darwin: mlock_unix.go is gated on `linux || darwin` — without this
+          # job a macOS-only build break is invisible to CI (the platform is
+          # documented as supported in SECURITY.md).
+          # 386: `int` is 32-bit here — the integer-overflow class fixed in
+          # v1.2.3 has no CI regression net on amd64 alone.
+          - GOOS: darwin
+            GOARCH: amd64
+          - GOOS: linux
+            GOARCH: 386
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build (${{ matrix.target.GOOS }}/${{ matrix.target.GOARCH }})
+        run: go build ./...
+        env:
+          GOOS: ${{ matrix.target.GOOS }}
+          GOARCH: ${{ matrix.target.GOARCH }}
+
+      - name: Vet (${{ matrix.target.GOOS }}/${{ matrix.target.GOARCH }})
+        run: go vet ./...
+        env:
+          GOOS: ${{ matrix.target.GOOS }}
+          GOARCH: ${{ matrix.target.GOARCH }}
+
+  vulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # Zero third-party deps keeps the CVE surface on the STDLIB only — this
+      # job is what actually checks it. @latest tracks the tool's own fixes;
+      # pin a specific version if reproducibility of the TOOL matters more.
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+
+      - name: Scan
+        run: govulncheck ./...
+
   lint:
     name: golangci-lint
     runs-on: ubuntu-latest

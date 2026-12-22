@@ -741,12 +741,13 @@ func TestBuildChain_MasksSensitiveKeys(t *testing.T) {
 	}
 }
 
-// TestExpander_RequiredOperator pins the ${VAR:?msg} semantics: the set case
-// must recursively expand the value like the plain ${VAR} path (regression:
-// the branch previously returned the raw value, so with HOST=$BASE the
-// reference ${HOST:?required} expanded to the literal "$BASE"), and mutually
+// TestExpander_RequiredOperator pins the ${VAR:?msg} properties the shared
+// Expand table cannot express: the set case recursively expands the value
+// through both reference shapes (regression: the branch previously returned
+// the raw value), a mid-string unset reference still errors, and mutually
 // required variables (A="${B:?}", B="${A:?}") surface a cycle error instead
-// of recursing until the depth limit.
+// of recursing until the depth limit. Plain set/unset rows live in
+// TestExpanderExpand.
 func TestExpander_RequiredOperator(t *testing.T) {
 	t.Run("set value is recursively expanded", func(t *testing.T) {
 		lookup := imLookup(map[string]string{"HOST": "$BASE", "BASE": "example.com"})
@@ -768,15 +769,6 @@ func TestExpander_RequiredOperator(t *testing.T) {
 		}
 		if got != "example.com" {
 			t.Errorf("Expand(${HOST:?required}) = %q, want %q", got, "example.com")
-		}
-
-		// Plain ${VAR} path for parity.
-		got, err = exp.Expand("${HOST}/x")
-		if err != nil {
-			t.Fatalf("Expand() error = %v", err)
-		}
-		if got != "example.com/x" {
-			t.Errorf("Expand(${HOST}/x) = %q, want %q", got, "example.com/x")
 		}
 	})
 
@@ -989,38 +981,124 @@ func TestExpandAllInMap_FastPathBounded(t *testing.T) {
 	}
 }
 
-// TestExpandAllInMap_LiteralReferencedBackward pins the dfs guard inside
-// DetectCycle: a literal value referenced from a value that is itself
-// referenced back (A literal "$B", B=$A) is NOT a cycle — B expands to A's
-// literal text and stops. The outer-loop skip alone was not enough; dfs(B)
-// scanned A's literal '$' run when reached through the reference and closed
-// a false cycle that rejected the whole file.
-// TestExpandAllInMap_AssignHardLimit pins the GEN-001 retrospective fix:
-// ':=' assignments create variables beyond the parsed set and are bounded
-// by HardMaxVariables — a crafted document cannot bypass the parse-time
-// MaxVariables check through many small assignment references.
-func TestExpandAllInMap_AssignHardLimit(t *testing.T) {
-	const perKey = 25
-	nKeys := (HardMaxVariables+500)/perKey + 1
-	vars := make(map[string]string, nKeys)
-	for k := 0; k < nKeys; k++ {
-		var b strings.Builder
-		for i := 0; i < perKey; i++ {
-			fmt.Fprintf(&b, "${K%d_%d:=x} ", k, i)
-		}
-		vars[fmt.Sprintf("SRC%d", k)] = b.String()
+// TestExpandAllInMap_AssignBudgetAndCeiling is the ':=' assignment-budget
+// table (GEN-001): assignment write-backs are bounded by HardMaxVariables
+// (the ceiling when ExpanderConfig.MaxVariables is unset), the budget is
+// backed by the caller's configured MaxVariables, and both bounds refuse to
+// over-fire on documents within the ceiling.
+func TestExpandAllInMap_AssignBudgetAndCeiling(t *testing.T) {
+	tests := []struct {
+		name         string
+		maxVariables int               // 0 = unset (hard-limit budget only)
+		vars         map[string]string // the map being expanded
+		wantErr      string            // substring of the variable-limit error; "" means accept
+		want         map[string]string // on success: entries the result must contain
+		wantLen      int               // on success: expected len(result); 0 = skip
+	}{
+		{
+			name: "hard limit exceeded across values trips the in-flight budget",
+			// budget = HardMaxVariables - 100 parsed keys = 9900 < 10000
+			// assignments; every value stays under the per-value length bound,
+			// so only the cross-value accumulation trips the ceiling — the
+			// shape a crafted multi-line document uses.
+			vars:    assignBudgetVars(100, 100),
+			wantErr: "variable limit",
+		},
+		{
+			name:    "hard limit exceeded via many small assignment keys",
+			vars:    assignBudgetVars((HardMaxVariables+500)/25, 25),
+			wantErr: "variable limit",
+		},
+		{
+			// 2 parsed keys + 4 assignments = 6 total > 4.
+			name:         "configured MaxVariables ceiling is enforced",
+			maxVariables: 4,
+			vars:         map[string]string{"A": "${X:=1}${Y:=2}${Z:=3}", "B": "${W:=4}"},
+			wantErr:      "variable limit (4)",
+		},
+		{
+			name:         "exactly at the configured ceiling still expands",
+			maxVariables: 4,
+			vars:         map[string]string{"A": "${X:=1}", "B": "${Y:=2}"},
+			want:         map[string]string{"A": "1", "B": "2", "X": "1", "Y": "2"},
+			wantLen:      4,
+		},
+		{
+			name: "assignments within the hard budget expand",
+			vars: map[string]string{"A": "${B:=fallback}", "C": "${B}"},
+			want: map[string]string{"B": "fallback", "C": "fallback"},
+		},
 	}
 
-	exp := NewExpander(ExpanderConfig{MaxDepth: 5, Lookup: imLookup(nil), Mode: ModeAll})
-	_, err := exp.ExpandAllInMap(vars, nil)
-	if err == nil {
-		t.Fatalf("ExpandAllInMap() = nil error, want the hard variable limit (assignments: %d)", nKeys*perKey)
-	}
-	if !strings.Contains(err.Error(), "hard variable limit") {
-		t.Errorf("error = %v, want it to name the hard variable limit", err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := ExpanderConfig{MaxDepth: 5, Lookup: imLookup(nil), Mode: ModeAll}
+			if tt.maxVariables > 0 {
+				cfg.MaxVariables = tt.maxVariables
+			}
+			e := NewExpander(cfg)
+			got, err := e.ExpandAllInMap(tt.vars, nil)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("ExpandAllInMap() error = %v, want nil", err)
+				}
+				if tt.wantLen > 0 && len(got) != tt.wantLen {
+					t.Errorf("len(result) = %d, want %d (result: %v)", len(got), tt.wantLen, got)
+				}
+				for k, v := range tt.want {
+					if got[k] != v {
+						t.Errorf("result[%q] = %q, want %q", k, got[k], v)
+					}
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("ExpandAllInMap() = nil error, want the variable-limit error")
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error = %v, want containing %q", err, tt.wantErr)
+			}
+		})
 	}
 }
 
+// assignBudgetVars builds nKeys variables whose values contain refsPerValue
+// '${K_<v>_<r>:=x}' write-backs each.
+func assignBudgetVars(nKeys, refsPerValue int) map[string]string {
+	vars := make(map[string]string, nKeys)
+	for v := 0; v < nKeys; v++ {
+		var b strings.Builder
+		for r := 0; r < refsPerValue; r++ {
+			b.WriteString("${A_")
+			b.WriteString(intToPadded(v, 3))
+			b.WriteString("_")
+			b.WriteString(intToPadded(r, 3))
+			b.WriteString(":=x}")
+		}
+		vars[paddedKey("K", v, 3)] = b.String()
+	}
+	return vars
+}
+
+// paddedKey renders prefix + zero-padded i (test helper).
+func paddedKey(prefix string, i, width int) string {
+	return prefix + intToPadded(i, width)
+}
+
+// intToPadded renders i zero-padded to width digits (test helper).
+func intToPadded(i, width int) string {
+	s := ""
+	for i > 0 || len(s) < width {
+		s = string(rune('0'+i%10)) + s
+		i /= 10
+	}
+	return s
+}
+
+// TestExpandAllInMap_LiteralReferencedBackward pins the dfs guard inside
+// DetectCycle: a literal value referenced from a value that is itself
+// referenced back (A literal "$B", B=$A) is NOT a cycle — B expands to A's
+// literal text and stops.
 func TestExpandAllInMap_LiteralReferencedBackward(t *testing.T) {
 	e := NewExpander(ExpanderConfig{MaxDepth: 5, Lookup: imLookup(nil), Mode: ModeAll})
 
@@ -1152,4 +1230,18 @@ func keyOf(value string) string {
 		}
 	}
 	return "C"
+}
+
+// TestExpandVariableSingleChar pins the defensive arm for a one-character
+// non-'$' input: it renders as itself instead of indexing past the end.
+func TestExpandVariableSingleChar(t *testing.T) {
+	e := NewExpander(ExpanderConfig{
+		MaxDepth: 5,
+		Lookup:   func(string) (string, bool) { return "", false },
+		Mode:     ModeEnv,
+	})
+	got, err := e.Expand("x")
+	if err != nil || got != "x" {
+		t.Errorf(`Expand("x") = (%q, %v), want ("x", nil)`, got, err)
+	}
 }

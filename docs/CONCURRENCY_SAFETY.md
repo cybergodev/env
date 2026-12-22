@@ -160,9 +160,6 @@ func (f *ComponentFactory) Close() error {
         return nil // Already closed
     }
 
-    f.mu.Lock()
-    defer f.mu.Unlock()
-
     // Close the auditor only if it implements io.Closer
     if c, ok := f.auditor.(io.Closer); ok {
         return c.Close()
@@ -170,6 +167,35 @@ func (f *ComponentFactory) Close() error {
     return nil
 }
 ```
+
+The CAS is the whole synchronization: it guarantees single execution of the
+teardown. There is no Close-vs-use lock — component accessors keep returning
+the (now-closed) components afterwards, and the built-in auditor turns every
+post-Close `Log*` into a no-op.
+
+### 6. Process-Global Knobs (Init-Time Contract)
+
+A few package-level knobs are deliberately plain variables, not atomics:
+`DefaultFileSystem` and `DefaultKeyPattern` (root), `DefaultPathValidator`
+(internal). They are read without locking, so assign them once at program
+initialization, before concurrent use — mutating one concurrently with
+`New`/`Load` is a data race by documented contract. The same init-time
+wiring rule applies to `RegisterParser`/`ForceRegisterParser`: the registry
+itself is mutex-protected, but each Loader snapshots it at construction.
+
+Everything else global is either atomic
+(`defaultLoader`, `memLockConfig`, `onStrictLockFailure`), mutex-protected
+(`globalParserRegistry`, the intern cache in `internal/keyutil.go`) or
+immutable after init (the forbidden-key table, sensitive-key patterns,
+`builtinParsers`, lookup tables).
+
+### 7. FileSystem Re-Entrancy
+
+The loader holds its write lock across `FileSystem.Setenv`/`Unsetenv`/
+`LookupEnv` calls (Apply, AutoApply Set, Delete). A custom FileSystem that
+calls back into the same Loader from those methods self-deadlocks on the
+non-reentrant RWMutex — the same contract the `UnmarshalEnv` callback
+already documents. Keep injected file systems free of loader re-entrancy.
 
 ---
 
@@ -217,11 +243,11 @@ func TestStress_HighConcurrency(t *testing.T)
 
 ## Race Detector Verification
 
-All tests are regularly run with the Go race detector:
+CI runs the race detector on every push:
 
 ```bash
-go test -race ./...
-go test -race -count=200 ./...  # Flaky race detection
+go test -race ./...          # automated in CI (-count=1)
+go test -race -count=200 ./...  # deeper flaky-race hunt, run locally on demand — not yet automated
 ```
 
 **Verified Packages:**
@@ -373,7 +399,8 @@ if !loader.IsClosed() {
 
 - **Horizontal:** Scales well with CPU cores (32 shards)
 - **Vertical:** Memory usage bounded by `MaxVariables` config
-- **Throughput:** ~1M+ ops/sec on modern hardware
+- **Throughput:** measure on your target hardware with the benchmark suite in
+  `benchmark_test.go` (`go test -bench . -benchmem`)
 
 ---
 

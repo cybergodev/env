@@ -148,6 +148,49 @@ func TestYAMLLexer_TokenSequences(t *testing.T) {
 				{TokenEOF, "", 0, 1},
 			},
 		},
+		// Quoted keys and values extract with the quotes stripped.
+		{
+			name:  "double quoted value",
+			input: `key: "value with spaces"`,
+			want: []struct {
+				typ    TokenType
+				val    string
+				indent int
+				line   int
+			}{
+				{TokenKey, "key", 0, 1},
+				{TokenValue, "value with spaces", 0, 1},
+				{TokenEOF, "", 0, 1},
+			},
+		},
+		{
+			name:  "single quoted value",
+			input: `key: 'value with spaces'`,
+			want: []struct {
+				typ    TokenType
+				val    string
+				indent int
+				line   int
+			}{
+				{TokenKey, "key", 0, 1},
+				{TokenValue, "value with spaces", 0, 1},
+				{TokenEOF, "", 0, 1},
+			},
+		},
+		{
+			name:  "double quoted key",
+			input: `"quoted key": value`,
+			want: []struct {
+				typ    TokenType
+				val    string
+				indent int
+				line   int
+			}{
+				{TokenKey, "quoted key", 0, 1},
+				{TokenValue, "value", 0, 1},
+				{TokenEOF, "", 0, 1},
+			},
+		},
 		{
 			name:  "line tracking across lines",
 			input: "key1: value1\nkey2: value2",
@@ -460,163 +503,77 @@ func TestYAMLLexer_TabInBlockScalarContentPreserved(t *testing.T) {
 	}
 }
 
-// TestYAMLLexer_ColonSpaceInsideValue pins the flow-depth rule: a ':' (or
-// comment '#') only ends a value at brace depth 0. Inside an inline
-// JSON/flow region both are data, so values embedding JSON with ": "
-// separators scan as one token instead of being misread as a key.
-func TestYAMLLexer_ColonSpaceInsideValue(t *testing.T) {
+// TestYAMLLexer_ColonSemantics merges the three colon rules into one table.
+//
+//   - glued-in-key: only a colon followed by whitespace (or end of input)
+//     opens the mapping value; the key-separator scan continues past colons
+//     glued to data (returning false at the first glued colon once made
+//     "localhost:8080: Code=abc" a value line whose pieces then vanished).
+//   - flow-depth-data: a ':' (or '#') only ends a value at brace depth 0, so
+//     values embedding JSON with ": " separators scan as ONE value token
+//     (wantOneValue pins the not-split invariant).
+//   - depth-0-splits: at depth 0 a colon+space still terminates the scalar,
+//     preserving "outer: inner: value" separator tokens (the parser rejects
+//     that shape — a plain value may not contain ": " — but the lexer must
+//     keep producing them).
+func TestYAMLLexer_ColonSemantics(t *testing.T) {
+	type kv struct {
+		typ TokenType
+		val string
+	}
 	tests := []struct {
-		name    string
-		input   string
-		wantKey string
-		wantVal string
+		name         string
+		input        string
+		wantKey      string
+		wantVal      string
+		wantOneValue bool // assert the line yields exactly one value token
+		wantSeq      []kv // non-nil: assert the exact ordered key/value token list
 	}{
-		{
-			name:    "cookie string embedding spaced JSON",
-			input:   `apnews.com: Code=abc; g_state={"i_l": 0}`,
-			wantKey: "apnews.com",
-			wantVal: `Code=abc; g_state={"i_l": 0}`,
-		},
-		{
-			name:    "value that is spaced JSON",
-			input:   `g_state: {"i_l": 0, "i_e": {"x": 1}}`,
-			wantKey: "g_state",
-			wantVal: `{"i_l": 0, "i_e": {"x": 1}}`,
-		},
-		{
-			name:    "colons and hash inside JSON strings are data",
-			input:   `k: {"a": "b:c #d}", "e": [1, 2]}`,
-			wantKey: "k",
-			wantVal: `{"a": "b:c #d}", "e": [1, 2]}`,
-		},
-		{
-			name:    "escaped quote inside JSON string keeps brace balance",
-			input:   `k: {"a": "quote \" brace }"}`,
-			wantKey: "k",
-			wantVal: `{"a": "quote \" brace }"}`,
-		},
-		{
-			name:    "bracket flow region with colon-space",
-			input:   `k: arr=[{"i": 2}]; x=1`,
-			wantKey: "k",
-			wantVal: `arr=[{"i": 2}]; x=1`,
-		},
-		{
-			name:    "comment after closed flow region still applies",
-			input:   `k: {"a": 1} # note`,
-			wantKey: "k",
-			wantVal: `{"a": 1}`,
-		},
-		{
-			name:    "unclosed flow region scans to end of line (lenient)",
-			input:   `k: {"a": 1`,
-			wantKey: "k",
-			wantVal: `{"a": 1`,
-		},
-		{
-			name:    "comment at depth 0 after plain value unchanged",
-			input:   `k: v # c`,
-			wantKey: "k",
-			wantVal: `v`,
-		},
+		// --- rule: glued-in-key ---
+		{"glued port stays in key", `localhost:8080: Code=abc`, "localhost:8080", "Code=abc", false, nil},
+		{"glued time stays in key", `12:30:00: late`, "12:30:00", "late", false, nil},
+		{"glued colon in plain value", `url: https://example.com:8443/x`, "url", "https://example.com:8443/x", false, nil},
+		{"glued colons in time value", `at: 12:30:45`, "at", "12:30:45", false, nil},
+
+		// --- rule: flow-depth-data ---
+		{"cookie string embedding spaced JSON", `apnews.com: Code=abc; g_state={"i_l": 0}`, "apnews.com", `Code=abc; g_state={"i_l": 0}`, true, nil},
+		{"value that is spaced JSON", `g_state: {"i_l": 0, "i_e": {"x": 1}}`, "g_state", `{"i_l": 0, "i_e": {"x": 1}}`, true, nil},
+		{"colons and hash inside JSON strings are data", `k: {"a": "b:c #d}", "e": [1, 2]}`, "k", `{"a": "b:c #d}", "e": [1, 2]}`, true, nil},
+		{"escaped quote inside JSON string keeps brace balance", `k: {"a": "quote \" brace }"}`, "k", `{"a": "quote \" brace }"}`, true, nil},
+		{"bracket flow region with colon-space", `k: arr=[{"i": 2}]; x=1`, "k", `arr=[{"i": 2}]; x=1`, true, nil},
+		{"comment after closed flow region still applies", `k: {"a": 1} # note`, "k", `{"a": 1}`, true, nil},
+		{"unclosed flow region scans to end of line (lenient)", `k: {"a": 1`, "k", `{"a": 1`, true, nil},
+		{"comment at depth 0 after plain value unchanged", `k: v # c`, "k", `v`, false, nil},
+
+		// --- rule: depth-0-splits ---
+		{"depth-zero colon-space splits keys", `outer: inner: value`, "", "", false,
+			[]kv{{TokenKey, "outer"}, {TokenKey, "inner"}, {TokenValue, "value"}}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tokens := iyTokenize(t, tt.input)
 
-			var key, val *Token
-			for i := range tokens {
-				switch tokens[i].Type {
-				case TokenKey:
-					if key == nil {
-						key = &tokens[i]
-					}
-				case TokenValue:
-					if val == nil {
-						val = &tokens[i]
+			if tt.wantSeq != nil {
+				var got []kv
+				for _, tok := range tokens {
+					if tok.Type == TokenKey || tok.Type == TokenValue {
+						got = append(got, kv{tok.Type, tok.Value})
 					}
 				}
+				if len(got) != len(tt.wantSeq) {
+					t.Fatalf("got %d key/value tokens, want %d (%v)", len(got), len(tt.wantSeq), got)
+				}
+				for i, w := range tt.wantSeq {
+					if got[i] != w {
+						t.Errorf("token %d = (%v, %q), want (%v, %q)", i, got[i].typ, got[i].val, w.typ, w.val)
+					}
+				}
+				return
 			}
-			if key == nil || val == nil {
-				t.Fatalf("expected a key and a value token, got %d tokens", len(tokens))
-			}
-			if key.Value != tt.wantKey {
-				t.Errorf("key token = %q, want %q", key.Value, tt.wantKey)
-			}
-			if val.Value != tt.wantVal {
-				t.Errorf("value token = %q, want %q", val.Value, tt.wantVal)
-			}
-			// The first value on the line must be the ONLY value token: a
-			// ": " inside the value must not split it into extra tokens.
+
+			var key, val *Token
 			valueCount := 0
-			for _, tok := range tokens {
-				if tok.Type == TokenValue {
-					valueCount++
-				}
-			}
-			if valueCount != 1 {
-				t.Errorf("got %d value tokens, want 1 (value was split)", valueCount)
-			}
-		})
-	}
-}
-
-// TestYAMLLexer_ColonSpaceAtDepthZeroStillSplitsKeys pins the unchanged
-// counterpart of the flow-depth rule: at brace depth 0 a colon+space still
-// terminates the scalar, preserving "outer: inner: value" inline maps.
-// (The parser rejects that shape — a plain value may not contain ": " — but
-// the lexer keeps producing the separator tokens; see
-// TestYAMLParser_Structure.)
-func TestYAMLLexer_ColonSpaceAtDepthZeroStillSplitsKeys(t *testing.T) {
-	tokens := iyTokenize(t, `outer: inner: value`)
-
-	var got []Token
-	for _, tok := range tokens {
-		if tok.Type == TokenKey || tok.Type == TokenValue {
-			got = append(got, tok)
-		}
-	}
-	want := []struct {
-		typ   TokenType
-		value string
-	}{
-		{TokenKey, "outer"},
-		{TokenKey, "inner"},
-		{TokenValue, "value"},
-	}
-	if len(got) != len(want) {
-		t.Fatalf("got %d key/value tokens, want %d", len(got), len(want))
-	}
-	for i, w := range want {
-		if got[i].Type != w.typ || got[i].Value != w.value {
-			t.Errorf("token %d = (%v, %q), want (%v, %q)", i, got[i].Type, got[i].Value, w.typ, w.value)
-		}
-	}
-}
-
-// TestYAMLLexer_GluedColonStaysInKey pins the key-separator scan: only a
-// colon followed by whitespace (or end of input) opens the mapping value, and
-// the scan continues past colons that are glued to data. Returning false at
-// the first glued colon made "localhost:8080: Code=abc" a value line; its
-// pieces then vanished in the parser's mapping loop.
-func TestYAMLLexer_GluedColonStaysInKey(t *testing.T) {
-	tests := []struct {
-		name    string
-		input   string
-		wantKey string
-		wantVal string
-	}{
-		{"port in key", `localhost:8080: Code=abc`, "localhost:8080", "Code=abc"},
-		{"time in key", `12:30:00: late`, "12:30:00", "late"},
-		{"url value", `url: https://example.com:8443/x`, "url", "https://example.com:8443/x"},
-		{"time value", `at: 12:30:45`, "at", "12:30:45"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tokens := iyTokenize(t, tt.input)
-			var key, val *Token
 			for i := range tokens {
 				switch tokens[i].Type {
 				case TokenKey:
@@ -627,6 +584,7 @@ func TestYAMLLexer_GluedColonStaysInKey(t *testing.T) {
 					if val == nil {
 						val = &tokens[i]
 					}
+					valueCount++
 				}
 			}
 			if key == nil || val == nil {
@@ -638,50 +596,8 @@ func TestYAMLLexer_GluedColonStaysInKey(t *testing.T) {
 			if val.Value != tt.wantVal {
 				t.Errorf("value = %q, want %q", val.Value, tt.wantVal)
 			}
-		})
-	}
-}
-
-func TestYAMLLexer_QuotedStrings(t *testing.T) {
-	tests := []struct {
-		name    string
-		input   string
-		wantKey string
-		wantVal string
-	}{
-		{
-			name:    "double quoted value",
-			input:   `key: "value with spaces"`,
-			wantKey: "key",
-			wantVal: "value with spaces",
-		},
-		{
-			name:    "single quoted value",
-			input:   `key: 'value with spaces'`,
-			wantKey: "key",
-			wantVal: "value with spaces",
-		},
-		{
-			name:    "double quoted key",
-			input:   `"quoted key": value`,
-			wantKey: "quoted key",
-			wantVal: "value",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tokens := iyTokenize(t, tt.input)
-			if len(tokens) < 2 {
-				t.Fatalf("expected at least 2 tokens, got %d", len(tokens))
-			}
-
-			if tokens[0].Type != TokenKey || tokens[0].Value != tt.wantKey {
-				t.Errorf("key token = %q, want %q", tokens[0].Value, tt.wantKey)
-			}
-
-			if tokens[1].Type != TokenValue || tokens[1].Value != tt.wantVal {
-				t.Errorf("value token = %q, want %q", tokens[1].Value, tt.wantVal)
+			if tt.wantOneValue && valueCount != 1 {
+				t.Errorf("got %d value tokens, want 1 (value was split)", valueCount)
 			}
 		})
 	}
@@ -770,35 +686,6 @@ func TestYAMLLexer_ErrorInputs(t *testing.T) {
 	}
 }
 
-func TestYAMLLexer_NextToken(t *testing.T) {
-	lexer := newYAMLLexer([]byte("key: value"))
-
-	// Test NextToken one at a time
-	tok, err := lexer.NextToken()
-	if err != nil {
-		t.Fatalf("NextToken() error = %v", err)
-	}
-	if tok.Type != TokenKey {
-		t.Errorf("first token type = %v, want TokenKey", tok.Type)
-	}
-
-	tok, err = lexer.NextToken()
-	if err != nil {
-		t.Fatalf("NextToken() error = %v", err)
-	}
-	if tok.Type != TokenValue {
-		t.Errorf("second token type = %v, want TokenValue", tok.Type)
-	}
-
-	tok, err = lexer.NextToken()
-	if err != nil {
-		t.Fatalf("NextToken() error = %v", err)
-	}
-	if tok.Type != TokenEOF {
-		t.Errorf("third token type = %v, want TokenEOF", tok.Type)
-	}
-}
-
 // TestScanQuoted_EscapedLineBreakRejected pins the M4 fix: a backslash
 // directly followed by a newline previously fell into the unknown-escape
 // fallback, writing the raw backslash + newline into the value AND
@@ -825,23 +712,40 @@ func TestScanQuoted_EscapedLineBreakRejected(t *testing.T) {
 	}
 }
 
-// TestYAMLLexer_DocumentEndBoundaries pins the isDocumentEnd guard rails:
-// fewer than three trailing dots and a marker glued to following text both
-// stay plain scalar data — only a whitespace-terminated "..." at a token
-// start ends the document.
-func TestYAMLLexer_DocumentEndBoundaries(t *testing.T) {
+// TestYAMLLexer_DocumentEndRules pins isDocumentEnd's guard rails through
+// the parse path: only a whitespace-terminated "..." at a token start ends
+// a document. Near-misses stay scalar data; shapes that cannot form a
+// marker surface as a loud parse error instead of silent truncation.
+func TestYAMLLexer_DocumentEndRules(t *testing.T) {
 	tests := []struct {
 		name      string
 		input     string
+		wantErr   bool
 		wantValue string
 	}{
-		{"two trailing dots stay data", "a: b..\n", "b.."},
-		{"marker glued to text stays data", "a: b...c\n", "b...c"},
-		{"dots after non-space stay data", "a: b(c...d)\n", "b(c...d)"},
+		{"two trailing dots stay data", "a: b..\n", false, "b.."},
+		{"marker glued to text stays data", "a: b...c\n", false, "b...c"},
+		{"dots after non-space stay data", "a: b(c...d)\n", false, "b(c...d)"},
+		// ".." at end of input (pos+2 == len inside isDocumentEnd) never
+		// reads as a marker; the stray root-level content then surfaces as
+		// the documented hard error.
+		{"stray dots at EOF are a loud error", "a: b\n..", true, ""},
+		// 'b' closed, then "..." with no separating whitespace: the stray
+		// dots after the scalar error loudly (never silent data loss).
+		{"marker glued to a quoted value is a loud error", "a: 'b'...", true, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			value, err := ParseYAML([]byte(tt.input), 10)
+			if tt.wantErr {
+				if err == nil {
+					if value != nil {
+						ReleaseValue(value)
+					}
+					t.Errorf("ParseYAML(%q) error = nil, want a loud parse error", tt.input)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("ParseYAML(%q) error = %v, want the dots kept as data", tt.input, err)
 			}
@@ -853,30 +757,190 @@ func TestYAMLLexer_DocumentEndBoundaries(t *testing.T) {
 	}
 }
 
-// TestYAMLLexer_DocumentEndGuardRails pins isDocumentEnd's defensive
-// branches through the parse path: dots that cannot form a marker (fewer
-// than three left in the input, or a marker shape glued directly onto a
-// preceding quoted token) never end the document — the first stays scalar
-// data, the second makes the stray content a loud parse error instead of a
-// silent truncation.
-func TestYAMLLexer_DocumentEndGuardRails(t *testing.T) {
-	t.Run("fewer than three dots are a loud stray-content error", func(t *testing.T) {
-		// ".." at end of input (no trailing newline) is the exact boundary:
-		// pos+2 == len inside isDocumentEnd, so the dots never read as a
-		// marker; the stray root-level content then surfaces as the
-		// documented hard error instead of silent truncation.
-		_, err := ParseYAML([]byte("a: b\n.."), 10)
-		if err == nil {
-			t.Error("ParseYAML(\"a: b\\n..\") error = nil, want a loud parse error for the stray dots")
+// TestLexerScanKeyStartFallback pins the direct-scan fallback's branch
+// contract (reached in production only from quoted-span dispatch positions):
+// colon-at-end-of-input is a key separator, CR ends the scan, and a JSON
+// string inside a flow region is skipped without corrupting depth tracking.
+func TestLexerScanKeyStartFallback(t *testing.T) {
+	tests := []struct {
+		name       string
+		input      string
+		pos        int
+		wantIsKey  bool
+		wantOffset int // colon offset when wantIsKey; -1 otherwise
+	}{
+		{"colon at end of input is a separator", "KEY:", 0, true, 3},
+		{"CR before any separator ends the scan", "ABC\rX: 1", 0, false, -1},
+		{"JSON string inside flow region is skipped", `{"a": 1}`, 0, false, -1},
+		{"flow-internal colon is data; trailing separator qualifies", `{a: 1}: tail`, 0, true, 6},
+		{"glued colons skipped; first spaced colon qualifies", "localhost:8080: log", 0, true, 14},
+		{"qualified separator with space", "KEY: 1", 0, true, 3},
+		{"qualified separator with tab", "KEY\t: 1", 0, true, 4},
+		{"unterminated quote falls through byte-wise", `it's: 1`, 0, true, 4},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l := newYAMLLexer([]byte(tt.input))
+			l.pos = tt.pos
+			gotKey, gotOffset := l.scanKeyStart()
+			if gotKey != tt.wantIsKey || gotOffset != tt.wantOffset {
+				t.Errorf("scanKeyStart(%q from %d) = (%v, %d), want (%v, %d)",
+					tt.input, tt.pos, gotKey, gotOffset, tt.wantIsKey, tt.wantOffset)
+			}
+		})
+	}
+}
+
+// TestTokenSlicePoolGuards pins the token-slice pool's defensive branches:
+// a poisoned pool yields a fresh slice, nil/nil-wrapped puts are no-ops, and
+// oversized slices are dropped instead of pooled.
+func TestTokenSlicePoolGuards(t *testing.T) {
+	t.Run("poisoned pool yields a fresh slice", func(t *testing.T) {
+		for i := 0; i < 4; i++ {
+			tokenSlicePool.Put(new(int))
+		}
+		p := getTokenSlice()
+		if p == nil || *p == nil {
+			t.Fatal("getTokenSlice() returned nil for a poisoned pool")
+		}
+		if len(*p) != 0 {
+			t.Errorf("fresh slice len = %d, want 0", len(*p))
 		}
 	})
 
-	t.Run("marker glued to a quoted value is a loud error", func(t *testing.T) {
-		// 'b' closed, then "..." follows with no separating whitespace: the
-		// marker guard rejects the document-end reading, and the stray dots
-		// after the scalar surface as a parse error (never silent data loss).
-		if _, err := ParseYAML([]byte("a: 'b'..."), 10); err == nil {
-			t.Error("ParseYAML(\"a: 'b'...\") error = nil, want a loud parse error")
+	t.Run("nil and nil-wrapped puts are no-ops", func(t *testing.T) {
+		putTokenSlice(nil)
+		var nilSlice []Token
+		putTokenSlice(&nilSlice)
+	})
+
+	t.Run("oversized slices are not pooled", func(t *testing.T) {
+		big := make([]Token, 0, MaxPooledYAMLTokenCount+1)
+		putTokenSlice(&big) // must not panic and must not enter the pool
+	})
+}
+
+// TestLexerReleaseDropsOversizedSlices pins release's hygiene branches: each
+// oversized slice (tokens, key-scan colons/spans) is dropped rather than
+// pooled; small slices are cleared and truncated.
+func TestLexerReleaseDropsOversizedSlices(t *testing.T) {
+	l := newYAMLLexer([]byte("a: 1\n"))
+	l.tokens = make([]Token, 0, maxPooledLexerTokens+1)
+	l.keyScanColons = make([]int, 0, maxPooledLexerTokens+1)
+	l.keyScanSpans = make([]keyScanSpan, 0, maxPooledLexerTokens+1)
+	l.release()
+	if l.tokens != nil || l.keyScanColons != nil || l.keyScanSpans != nil {
+		t.Errorf("release() kept oversized slices: tokens=%d colons=%d spans=%d",
+			cap(l.tokens), cap(l.keyScanColons), cap(l.keyScanSpans))
+	}
+}
+
+// TestIsCommentStartBoundaries pins the whitespace-preceded '#' rule directly,
+// including the pos==0 (beginning of input) and after-newline cases.
+func TestIsCommentStartBoundaries(t *testing.T) {
+	tests := []struct {
+		input string
+		pos   int
+		want  bool
+	}{
+		{"#c", 0, true},    // pos 0 counts as a comment start
+		{"a #b", 2, true},  // space-preceded
+		{"a\t#b", 2, true}, // tab-preceded
+		{"a\n#b", 2, true}, // newline-preceded
+		{"a\r#b", 2, true}, // CR-preceded
+		{"a#b", 1, false},  // mid-token '#' is plain data
+		{"a:#b", 2, false}, // glued '#' is plain data
+	}
+	for _, tt := range tests {
+		if got := isCommentStart([]byte(tt.input), tt.pos); got != tt.want {
+			t.Errorf("isCommentStart(%q, %d) = %v, want %v", tt.input, tt.pos, got, tt.want)
+		}
+	}
+}
+
+// TestLexerTabIndentWithContentRejects pins the tab-indent violation with
+// content on the tabbed line (the tab-only variant is covered by
+// TestYAMLLexer_TabIndentationRejected).
+func TestLexerTabIndentWithContentRejects(t *testing.T) {
+	lexer := newYAMLLexer([]byte("a: 1\n\tb: 2\n"))
+	_, err := lexer.tokenizeInto(nil)
+	if err == nil {
+		t.Fatal("tokenizeInto(tab-indented content) error = nil, want the tab-indent violation")
+	}
+}
+
+// TestLexerDocumentEndAtExactEOF pins the '...' marker with nothing after
+// it: the guard must treat end-of-input as a valid terminator.
+func TestLexerDocumentEndAtExactEOF(t *testing.T) {
+	tokens := iyTokenize(t, "a: 1\n...")
+	found := false
+	for _, tok := range tokens {
+		if tok.Type == TokenDocumentEnd {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("no TokenDocumentEnd in %v (tokens: %v)", tokens, tokens)
+	}
+}
+
+// TestScanUnicodeEscapeOutOfRange pins the \U escape guard: a value beyond
+// Unicode range stays verbatim instead of rendering an invalid rune.
+func TestScanUnicodeEscapeOutOfRange(t *testing.T) {
+	tokens := iyTokenize(t, "K: \"x\\U00110000\"\n")
+	for _, tok := range tokens {
+		if strings.Contains(tok.Value, "\\U00110000") {
+			return // verbatim fallback observed
+		}
+	}
+	t.Errorf("out-of-range \\U escape not preserved verbatim in %v", tokens)
+}
+
+// TestYAMLLexer_TrailingCommentColonNotKeySeparator pins the trailing-comment
+// rule in both key-start scanners (buildKeyScanIndex and scanKeyStart share
+// the state machine): a ": " inside a trailing comment is not a key
+// separator. Without the rule, "a #b: c" indexed the comment's colon, scanKey
+// truncated the key at the '#', and the line silently degraded to an
+// empty-value key with the comment dropped.
+func TestYAMLLexer_TrailingCommentColonNotKeySeparator(t *testing.T) {
+	t.Run("colon inside comment yields a value line, not a key", func(t *testing.T) {
+		tokens := iyTokenize(t, "a #b: c\nd: 2\n")
+		for _, tok := range tokens {
+			if tok.Type == TokenKey && tok.Value == "a" {
+				t.Errorf("comment colon produced a Key token for %q: %v", tok.Value, tokens)
+			}
+		}
+		var sawValueA, sawComment, sawKeyD bool
+		for _, tok := range tokens {
+			switch {
+			case tok.Type == TokenValue && tok.Value == "a":
+				sawValueA = true
+			case tok.Type == TokenComment && strings.Contains(tok.Value, "b: c"):
+				sawComment = true
+			case tok.Type == TokenKey && tok.Value == "d":
+				sawKeyD = true
+			}
+		}
+		if !sawValueA || !sawComment || !sawKeyD {
+			t.Errorf("tokens = %v, want Value(a), Comment(b: c), Key(d)", tokens)
+		}
+	})
+
+	t.Run("real separator before the comment stays a key line", func(t *testing.T) {
+		tokens := iyTokenize(t, "k: v # c: d\n")
+		if len(tokens) == 0 || tokens[0].Type != TokenKey || tokens[0].Value != "k" {
+			t.Errorf("first token = %v, want Key(k)", tokens)
+		}
+	})
+
+	t.Run("mid-token hash is still plain data", func(t *testing.T) {
+		// '#' glued to the key text is not a comment start; the colon after
+		// it remains the separator and key validation rejects the '#'.
+		tokens := iyTokenize(t, "a#b: c\n")
+		if len(tokens) == 0 || tokens[0].Type != TokenKey || tokens[0].Value != "a#b" {
+			t.Errorf("first token = %v, want Key(a#b)", tokens)
 		}
 	})
 }

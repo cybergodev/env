@@ -385,6 +385,13 @@ func (sv *SecureValue) IsClosed() bool {
 var _ io.Closer = (*SecureValue)(nil)
 
 // Masked returns a masked representation for logging.
+//
+// Unlike the key/value masks ("[MASKED]", which reveal neither content nor
+// length), this debug token embeds the value's byte length
+// ("[SECURE:<N> bytes]") — a deliberate, documented affordance (see
+// docs/SECURITY.md, "Masking side channel"): anyone who can read the logs
+// learns the secret's length and its rotation over time. When length is
+// itself sensitive, do not log Masked() output.
 func (sv *SecureValue) Masked() string {
 	if sv == nil {
 		return "[NIL]"

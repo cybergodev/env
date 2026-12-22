@@ -113,6 +113,13 @@ func TestStruct(t *testing.T) {
 			wantLen: 4,
 		},
 		{
+			// Top-level struct pointer takes the val.Elem() dereference path.
+			name:    "top-level struct pointer",
+			input:   &testStruct{Name: "ptr"},
+			want:    map[string]string{"NAME": "ptr"},
+			wantLen: 4,
+		},
+		{
 			name:    "empty struct",
 			input:   struct{}{},
 			wantLen: 0,
@@ -615,177 +622,187 @@ func TestStructInto(t *testing.T) {
 	}
 }
 
-// TestStructEmptyStringRoundTripAsymmetry pins the empty-string round-trip
-// asymmetry: marshal OMITS fields whose rendered value is "" (the
-// `strVal != ""` gate in marshalStruct), so an explicitly-empty field does
-// not survive Struct → StructInto. On the way back the key is simply absent,
-// so envDefault applies (or the zero value remains). Reported, not fixed:
-// the flat map format has no representation for an explicit empty value.
-func TestStructEmptyStringRoundTripAsymmetry(t *testing.T) {
-	type cfg struct {
+// TestStructRoundTrip is the single marshal→unmarshal round-trip table (the
+// merge of the former empty-string-asymmetry, slice-comma, duration-slice,
+// any-field, nil-pointer-stability and byte-array/whitespace round-trip
+// tests). Each row pins one representation fix: what Struct emits and that
+// StructInto reads the emitted form back faithfully.
+func TestStructRoundTrip(t *testing.T) {
+	type cfgAsym struct {
 		Name string `env:"NAME" envDefault:"fallback"`
 	}
-
-	m, err := Struct(cfg{Name: ""}, "")
-	if err != nil {
-		t.Fatalf("Struct() error = %v", err)
-	}
-	if _, exists := m["NAME"]; exists {
-		t.Fatalf("Struct(empty field) emitted NAME=%q; empty values should be omitted", m["NAME"])
-	}
-
-	var out cfg
-	if err := StructInto(m, reflect.ValueOf(&out).Elem(), ""); err != nil {
-		t.Fatalf("StructInto() error = %v", err)
-	}
-	if out.Name != "fallback" {
-		t.Errorf("round trip Name = %q, want %q (explicit empty lost to envDefault)", out.Name, "fallback")
-	}
-}
-
-// TestStructSliceCommaRoundTrip pins that []string elements containing the
-// list separator or a quote mark survive the flat map format: valueToString
-// quotes such elements and SplitQuotedComma reassembles them. (Before the
-// fix this was silent corruption: ["a,b", "c"] came back as ["a", "b", "c"].)
-func TestStructSliceCommaRoundTrip(t *testing.T) {
-	type cfg struct {
+	type cfgTags struct {
 		Tags []string `env:"TAGS"`
 	}
-
-	m, err := Struct(cfg{Tags: []string{"a,b", "c"}}, "")
-	if err != nil {
-		t.Fatalf("Struct() error = %v", err)
-	}
-	if m["TAGS"] != `"a,b",c` {
-		t.Fatalf("Struct() TAGS = %q, want %q (comma element quoted)", m["TAGS"], `"a,b",c`)
-	}
-
-	var out cfg
-	if err := StructInto(m, reflect.ValueOf(&out).Elem(), ""); err != nil {
-		t.Fatalf("StructInto() error = %v", err)
-	}
-	want := []string{"a,b", "c"}
-	if !reflect.DeepEqual(out.Tags, want) {
-		t.Errorf("round trip Tags = %v, want %v (comma element must stay one element)", out.Tags, want)
-	}
-
-	// An embedded quote mark is escaped inside the quoted element and also
-	// survives the round trip.
-	m2, err := Struct(cfg{Tags: []string{`he said "hi"`, "plain"}}, "")
-	if err != nil {
-		t.Fatalf("Struct() error = %v", err)
-	}
-	var out2 cfg
-	if err := StructInto(m2, reflect.ValueOf(&out2).Elem(), ""); err != nil {
-		t.Fatalf("StructInto() error = %v", err)
-	}
-	want2 := []string{`he said "hi"`, "plain"}
-	if !reflect.DeepEqual(out2.Tags, want2) {
-		t.Errorf("round trip Tags = %v, want %v (quoted element with escapes)", out2.Tags, want2)
-	}
-}
-
-// TestStructDurationSliceRoundTrip pins []time.Duration support in the
-// struct-mapping layer (D-002/MAJ-3): the element grammar must match
-// GetSlice[time.Duration], which parses duration spellings ("30s", "1m").
-// Previously the struct path rejected them as "invalid integer value" while
-// MarshalStruct called the same field "unsupported slice type".
-func TestStructDurationSliceRoundTrip(t *testing.T) {
-	type cfg struct {
+	type cfgDur struct {
 		Timeouts []time.Duration `env:"TIMEOUTS,envDefault:30s,1m0s"`
 	}
-
-	// Default value parsing takes the duration branch.
-	var c cfg
-	if err := StructInto(map[string]string{}, reflect.ValueOf(&c).Elem(), ""); err != nil {
-		t.Fatalf("StructInto(default) error = %v", err)
-	}
-	want := []time.Duration{30 * time.Second, time.Minute}
-	if !reflect.DeepEqual(c.Timeouts, want) {
-		t.Errorf("Timeouts = %v, want %v", c.Timeouts, want)
-	}
-
-	// Marshaling renders Duration.String() spellings...
-	m, err := Struct(cfg{Timeouts: want}, "")
-	if err != nil {
-		t.Fatalf("Struct() error = %v", err)
-	}
-	if m["TIMEOUTS"] != "30s,1m0s" {
-		t.Fatalf("Struct() TIMEOUTS = %q, want %q", m["TIMEOUTS"], "30s,1m0s")
-	}
-
-	// ...and the rendering round-trips back.
-	var back cfg
-	if err := StructInto(m, reflect.ValueOf(&back).Elem(), ""); err != nil {
-		t.Fatalf("StructInto(round trip) error = %v", err)
-	}
-	if !reflect.DeepEqual(back.Timeouts, want) {
-		t.Errorf("round trip Timeouts = %v, want %v", back.Timeouts, want)
-	}
-
-	// An invalid spelling fails without echoing the input (convError).
-	err = StructInto(map[string]string{"TIMEOUTS": "30s,notaduration"}, reflect.ValueOf(&back).Elem(), "")
-	if err == nil {
-		t.Fatal("StructInto(invalid duration) error = nil, want error")
-	}
-}
-
-// TestStructAnyFieldRoundTrip pins the struct-mapping layer's handling of
-// interface-typed (`any`) fields end to end: MarshalStruct renders the
-// dynamic scalar and StructInto stores the string back, so a struct with an
-// any field round-trips instead of failing the whole operation with
-// "unsupported type: interface".
-func TestStructAnyFieldRoundTrip(t *testing.T) {
-	type cfg struct {
+	type cfgAny struct {
 		Name  string `env:"NAME"`
 		Extra any    `env:"EXTRA"`
 	}
-
-	m, err := Struct(cfg{Name: "x", Extra: "dynamic"}, "")
-	if err != nil {
-		t.Fatalf("Struct() error = %v, err", err)
-	}
-	if m["EXTRA"] != "dynamic" {
-		t.Fatalf("Struct() EXTRA = %q, want %q", m["EXTRA"], "dynamic")
-	}
-
-	var back cfg
-	if err := StructInto(m, reflect.ValueOf(&back).Elem(), ""); err != nil {
-		t.Fatalf("StructInto() error = %v, err", err)
-	}
-	if back.Name != "x" || back.Extra != "dynamic" {
-		t.Errorf("round trip = %q/%#v, want %q/%q", back.Name, back.Extra, "x", "dynamic")
-	}
-}
-
-// TestStructNilPointerRoundTripStable pins the round-trip stability of nil
-// nested pointers: marshal omits a nil pointer, and unmarshal leaves it nil
-// when the key space does not address it, so Struct→StructInto returns an
-// equal struct where it previously grew a zero-valued subtree.
-func TestStructNilPointerRoundTripStable(t *testing.T) {
 	type inner struct {
 		Host string `env:"HOST"`
 	}
-	type cfg struct {
+	type cfgNilPtr struct {
 		Name string `env:"NAME"`
 		DB   *inner `env:"DB"`
 	}
-
-	orig := cfg{Name: "svc"}
-	m, err := Struct(orig, "")
-	if err != nil {
-		t.Fatalf("Struct() error = %v", err)
-	}
-	if _, ok := m["DB_HOST"]; ok {
-		t.Fatalf("Struct() emitted DB_HOST = %q, want nil pointer omitted", m["DB_HOST"])
+	type cfgRaw struct {
+		Raw  []byte
+		Tags []string
 	}
 
-	var back cfg
-	if err := StructInto(m, reflect.ValueOf(&back).Elem(), ""); err != nil {
-		t.Fatalf("StructInto() error = %v", err)
+	tests := []struct {
+		name       string
+		in         any
+		newBack    func() any
+		want       map[string]string     // exact values the marshal phase must emit (partial)
+		wantAbsent []string              // keys the marshal phase must omit
+		check      func(*testing.T, any) // post-StructInto assertions on the back pointer
+		extra      func(*testing.T)      // row-specific additional phases
+	}{
+		// Reported, not fixed: marshal omits explicitly-empty fields, so an
+		// empty value is lost to envDefault on the way back (the flat map
+		// format has no representation for an explicit empty value).
+		{
+			name:       "empty string is lost to envDefault",
+			in:         cfgAsym{},
+			newBack:    func() any { return new(cfgAsym) },
+			wantAbsent: []string{"NAME"},
+			check: func(t *testing.T, back any) {
+				if got := back.(*cfgAsym).Name; got != "fallback" {
+					t.Errorf("round trip Name = %q, want %q (explicit empty lost to envDefault)", got, "fallback")
+				}
+			},
+		},
+		{
+			name:    "slice comma element stays quoted",
+			in:      cfgTags{Tags: []string{"a,b", "c"}},
+			newBack: func() any { return new(cfgTags) },
+			want:    map[string]string{"TAGS": `"a,b",c`},
+			check: func(t *testing.T, back any) {
+				want := []string{"a,b", "c"}
+				if got := back.(*cfgTags).Tags; !reflect.DeepEqual(got, want) {
+					t.Errorf("round trip Tags = %v, want %v (comma element must stay one element)", got, want)
+				}
+			},
+		},
+		{
+			name:    "slice quoted element with escapes survives",
+			in:      cfgTags{Tags: []string{`he said "hi"`, "plain"}},
+			newBack: func() any { return new(cfgTags) },
+			check: func(t *testing.T, back any) {
+				want := []string{`he said "hi"`, "plain"}
+				if got := back.(*cfgTags).Tags; !reflect.DeepEqual(got, want) {
+					t.Errorf("round trip Tags = %v, want %v (escaped element)", got, want)
+				}
+			},
+		},
+		// D-002/MAJ-3: []time.Duration renders via Duration.String(), the
+		// exact form GetSlice[time.Duration] and setSliceValue parse back.
+		{
+			name:    "duration slice renders and round-trips",
+			in:      cfgDur{Timeouts: []time.Duration{30 * time.Second, time.Minute}},
+			newBack: func() any { return new(cfgDur) },
+			want:    map[string]string{"TIMEOUTS": "30s,1m0s"},
+			check: func(t *testing.T, back any) {
+				want := []time.Duration{30 * time.Second, time.Minute}
+				if got := back.(*cfgDur).Timeouts; !reflect.DeepEqual(got, want) {
+					t.Errorf("round trip Timeouts = %v, want %v", got, want)
+				}
+			},
+			extra: func(t *testing.T) {
+				// Default values take the duration branch too.
+				var def cfgDur
+				if err := StructInto(map[string]string{}, reflect.ValueOf(&def).Elem(), ""); err != nil {
+					t.Fatalf("StructInto(default) error = %v", err)
+				}
+				want := []time.Duration{30 * time.Second, time.Minute}
+				if !reflect.DeepEqual(def.Timeouts, want) {
+					t.Errorf("default Timeouts = %v, want %v", def.Timeouts, want)
+				}
+				// An invalid spelling fails without echoing the input (convError).
+				var bad cfgDur
+				if err := StructInto(map[string]string{"TIMEOUTS": "30s,notaduration"}, reflect.ValueOf(&bad).Elem(), ""); err == nil {
+					t.Error("StructInto(invalid duration) error = nil, want error")
+				}
+			},
+		},
+		{
+			name:    "any field renders dynamic scalar and reads back",
+			in:      cfgAny{Name: "x", Extra: "dynamic"},
+			newBack: func() any { return new(cfgAny) },
+			want:    map[string]string{"EXTRA": "dynamic"},
+			check: func(t *testing.T, back any) {
+				got := back.(*cfgAny)
+				if got.Name != "x" || got.Extra != "dynamic" {
+					t.Errorf("round trip = %q/%#v, want %q/%q", got.Name, got.Extra, "x", "dynamic")
+				}
+			},
+		},
+		// PIN: a nil nested pointer omitted on marshal stays nil on unmarshal;
+		// it previously grew a zero-valued subtree.
+		{
+			name:       "nil nested pointer stays nil",
+			in:         cfgNilPtr{Name: "svc"},
+			newBack:    func() any { return new(cfgNilPtr) },
+			wantAbsent: []string{"DB_HOST"},
+			check: func(t *testing.T, back any) {
+				got := back.(*cfgNilPtr)
+				if got.Name != "svc" || got.DB != nil {
+					t.Errorf("round trip = %+v, want {Name:svc DB:nil} (nil pointer must stay nil)", got)
+				}
+			},
+		},
+		// []byte round-trips as comma-separated decimals; whitespace-bearing
+		// slice elements survive (marshal quotes them, unmarshal trims only
+		// unquoted elements).
+		{
+			name:    "byte array and whitespace slice elements",
+			in:      cfgRaw{Raw: []byte("hi!"), Tags: []string{"a ", " b", "c d"}},
+			newBack: func() any { return new(cfgRaw) },
+			want:    map[string]string{"RAW": "104,105,33"},
+			check: func(t *testing.T, back any) {
+				got := back.(*cfgRaw)
+				if string(got.Raw) != "hi!" {
+					t.Errorf("Raw = %v, want %q", got.Raw, "hi!")
+				}
+				want := []string{"a ", " b", "c d"}
+				if !reflect.DeepEqual(got.Tags, want) {
+					t.Errorf("Tags = %q, want %q (whitespace must survive the round trip)", got.Tags, want)
+				}
+			},
+		},
 	}
-	if !reflect.DeepEqual(orig, back) {
-		t.Errorf("round trip = %+v, want %+v (nil pointer must stay nil)", back, orig)
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m, err := Struct(tt.in, "")
+			if err != nil {
+				t.Fatalf("Struct() error = %v", err)
+			}
+			for k, v := range tt.want {
+				if m[k] != v {
+					t.Errorf("Struct()[%q] = %q, want %q", k, m[k], v)
+				}
+			}
+			for _, k := range tt.wantAbsent {
+				if got, ok := m[k]; ok {
+					t.Errorf("Struct() emitted %s=%q, want it omitted", k, got)
+				}
+			}
+			back := tt.newBack()
+			if err := StructInto(m, reflect.ValueOf(back).Elem(), ""); err != nil {
+				t.Fatalf("StructInto() error = %v", err)
+			}
+			if tt.check != nil {
+				tt.check(t, back)
+			}
+			if tt.extra != nil {
+				tt.extra(t)
+			}
+		})
 	}
 }
 
@@ -993,21 +1010,6 @@ type marshalPtrNestedBad struct {
 	Inner *marshalBadField
 }
 
-// TestMarshalStruct_TopLevelPointer covers Struct invoked with a non-nil
-// struct pointer (the val.Elem() dereference path).
-func TestMarshalStruct_TopLevelPointer(t *testing.T) {
-	type ptrTarget struct {
-		Host string `env:"HOST"`
-	}
-	got, err := Struct(&ptrTarget{Host: "h1"}, "")
-	if err != nil {
-		t.Fatalf("Struct(&struct) error = %v", err)
-	}
-	if got["HOST"] != "h1" {
-		t.Errorf("result[HOST] = %q, want %q", got["HOST"], "h1")
-	}
-}
-
 // TestStructIntoNestedPrefixSymmetry pins the marshal/unmarshal prefix
 // symmetry: nested structs map to PARENT_CHILD keys in both directions,
 // matching the JSON/YAML flatteners. Regression: StructInto previously passed
@@ -1084,27 +1086,24 @@ type errJSONMarshaler string
 
 func (errJSONMarshaler) MarshalJSON() ([]byte, error) { return nil, errors.New("json boom") }
 
-// TestMarshalStruct_MarshalerErrors covers TextMarshaler and json.Marshaler
-// implementations that fail: the error must surface instead of being
+// TestMarshalStruct_MarshalerErrors covers failing TextMarshaler and
+// json.Marshaler implementations: the error must surface instead of being
 // swallowed.
 func TestMarshalStruct_MarshalerErrors(t *testing.T) {
-	t.Run("TextMarshaler error", func(t *testing.T) {
-		type host struct {
-			F errTextMarshaler
-		}
-		if _, err := Struct(host{}, ""); err == nil {
-			t.Error("Struct(failing TextMarshaler) error = nil, want error")
-		}
-	})
-
-	t.Run("json.Marshaler error", func(t *testing.T) {
-		type host struct {
-			F errJSONMarshaler
-		}
-		if _, err := Struct(host{}, ""); err == nil {
-			t.Error("Struct(failing json.Marshaler) error = nil, want error")
-		}
-	})
+	tests := []struct {
+		name  string
+		input any
+	}{
+		{"TextMarshaler error", struct{ F errTextMarshaler }{}},
+		{"json.Marshaler error", struct{ F errJSONMarshaler }{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := Struct(tt.input, ""); err == nil {
+				t.Error("Struct(failing marshaler) error = nil, want error")
+			}
+		})
+	}
 }
 
 type textUnmarshalTarget struct {
@@ -1126,52 +1125,48 @@ func TestBuildPrefixedKey_LongKeys(t *testing.T) {
 	}
 }
 
-// TestStructIntoSelfReferential guards the recursion depth cap on the
-// unmarshal side: StructInto's pointer branch allocates nil pointer fields
-// (reflect.New) before recursing, so a self-referential type previously
-// recursed and allocated forever — the process died with an unrecoverable
-// `fatal error: out of memory` (verified empirically before the cap). The
-// embedded-pointer variant (type Node struct{ *Node }) flows through the same
-// pointer branch, so the depth cap must catch it too.
+// TestStructIntoSelfReferential guards the unmarshal depth cap: nil pointer
+// fields are allocated before recursing, so self-referential types previously
+// recursed forever (fatal OOM) — named and embedded-pointer shapes alike.
 func TestStructIntoSelfReferential(t *testing.T) {
-	t.Run("named field", func(t *testing.T) {
-		type node struct {
-			Next *node
-			Name string
-		}
-		var n node
-		err := StructInto(map[string]string{"NAME": "x"}, reflect.ValueOf(&n).Elem(), "")
-		if err == nil {
-			t.Fatal("StructInto(self-referential type) error = nil, want depth-limit error")
-		}
-		var me *MarshalError
-		if !errors.As(err, &me) {
-			t.Fatalf("StructInto(self-referential type) error = %T, want *MarshalError", err)
-		}
-	})
-
-	t.Run("embedded pointer", func(t *testing.T) {
-		type Node struct {
-			*Node
-			Name string
-		}
-		var n Node
-		err := StructInto(map[string]string{"NAME": "x"}, reflect.ValueOf(&n).Elem(), "")
-		if err == nil {
-			t.Fatal("StructInto(embedded self-reference) error = nil, want depth-limit error")
-		}
-		var me *MarshalError
-		if !errors.As(err, &me) {
-			t.Fatalf("StructInto(embedded self-reference) error = %T, want *MarshalError", err)
-		}
-	})
+	type node struct {
+		Next *node
+		Name string
+	}
+	type Node struct {
+		*Node
+		Name string
+	}
+	tests := []struct {
+		name   string
+		newDoc func() any
+	}{
+		{"named field", func() any { return new(node) }},
+		{"embedded pointer", func() any { return new(Node) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := tt.newDoc()
+			err := StructInto(map[string]string{"NAME": "x"}, reflect.ValueOf(n).Elem(), "")
+			if err == nil {
+				t.Fatal("StructInto(self-referential type) error = nil, want depth-limit error")
+			}
+			var me *MarshalError
+			if !errors.As(err, &me) {
+				t.Fatalf("StructInto(self-referential type) error = %T, want *MarshalError", err)
+			}
+		})
+	}
 }
 
 // TestErrStructDepthExceededField pins the empty-prefix fallback directly:
 // recursion at the root has accumulated no flattened key path yet, so the
 // error must report Field "value" instead of an empty field. (Root-depth
 // recursion is unreachable through the public Struct/StructInto entry
-// points, which always start with an empty prefix at depth 0.)
+// points, which always start with an empty prefix at depth 0.) A non-empty
+// prefix is a real key path, so it is masked (SEC-005) instead of passed
+// through — a sensitive subtree's depth error previously disclosed the
+// secret's key path in plain text.
 func TestErrStructDepthExceededField(t *testing.T) {
 	var me *MarshalError
 	if err := errStructDepthExceeded(""); !errors.As(err, &me) {
@@ -1181,51 +1176,41 @@ func TestErrStructDepthExceededField(t *testing.T) {
 	}
 	if err := errStructDepthExceeded("A_B"); !errors.As(err, &me) {
 		t.Fatalf("errStructDepthExceeded(prefix) = %T, want *MarshalError", err)
-	} else if me.Field != "A_B" {
-		t.Errorf("Field = %q, want the accumulated prefix passed through", me.Field)
+	} else if me.Field != "[MASKED]" {
+		t.Errorf("Field = %q, want \"[MASKED]\" (key path masked, SEC-005)", me.Field)
 	}
 }
 
-// TestImplementsTextMarshalerGuards pins the CanInterface guard directly:
-// values reflection refuses to export (an unexported field read without a
-// pointer to the parent) must report false instead of panicking.
-func TestImplementsTextMarshalerGuards(t *testing.T) {
+// TestImplementsGuards pins the reflection guards of both marshaler
+// predicates: unexported (CanInterface-refused) and unaddressable fields must
+// report false instead of panicking.
+func TestImplementsGuards(t *testing.T) {
 	unexported := reflect.ValueOf(struct{ t time.Time }{}).Field(0)
 	if unexported.CanInterface() {
 		t.Fatal("unexported field unexpectedly CanInterface — pick a different construction")
 	}
-	if implementsTextMarshaler(unexported) {
-		t.Error("implementsTextMarshaler(unexported time.Time) = true, want false")
-	}
-	if !implementsTextMarshaler(reflect.ValueOf(time.Now())) {
-		t.Error("implementsTextMarshaler(time.Time) = false, want true")
-	}
-}
+	addrUnexported := reflect.ValueOf(&struct{ t time.Time }{}).Elem().Field(0)
+	addrExported := reflect.ValueOf(&struct{ T time.Time }{}).Elem().Field(0)
 
-// TestImplementsTextUnmarshalerGuards pins the addressability/interface
-// guards directly for both field shapes: pointer fields need CanInterface,
-// and value fields need an addressable field whose Addr() can Interface().
-func TestImplementsTextUnmarshalerGuards(t *testing.T) {
-	// Pointer-kind field that cannot Interface(): unexported pointer field.
-	if implementsTextUnmarshaler(reflect.ValueOf(struct{ p *time.Time }{}).Field(0)) {
-		t.Error("implementsTextUnmarshaler(unexported pointer field) = true, want false")
+	tests := []struct {
+		name string
+		pred func(reflect.Value) bool
+		val  reflect.Value
+		want bool
+	}{
+		{"marshaler: unexported field", implementsTextMarshaler, unexported, false},
+		{"marshaler: exported time.Time value", implementsTextMarshaler, reflect.ValueOf(time.Now()), true},
+		{"unmarshaler: unexported pointer field", implementsTextUnmarshaler, reflect.ValueOf(struct{ p *time.Time }{}).Field(0), false},
+		{"unmarshaler: unaddressable value field", implementsTextUnmarshaler, reflect.ValueOf(struct{ T time.Time }{}).Field(0), false},
+		{"unmarshaler: addressable unexported field", implementsTextUnmarshaler, addrUnexported, false},
+		{"unmarshaler: addressable exported field", implementsTextUnmarshaler, addrExported, true},
 	}
-
-	// Value-kind field that is not addressable (field of a non-pointer value).
-	if implementsTextUnmarshaler(reflect.ValueOf(struct{ T time.Time }{}).Field(0)) {
-		t.Error("implementsTextUnmarshaler(unaddressable field) = true, want false")
-	}
-
-	// Addressable but unexported: Addr().CanInterface() is false.
-	v := struct{ t time.Time }{}
-	if implementsTextUnmarshaler(reflect.ValueOf(&v).Elem().Field(0)) {
-		t.Error("implementsTextUnmarshaler(addressable unexported field) = true, want false")
-	}
-
-	// The positive path: an addressable exported time.Time field.
-	w := struct{ T time.Time }{}
-	if !implementsTextUnmarshaler(reflect.ValueOf(&w).Elem().Field(0)) {
-		t.Error("implementsTextUnmarshaler(addressable time.Time) = false, want true")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.pred(tt.val); got != tt.want {
+				t.Errorf("%s = %v, want %v", tt.name, got, tt.want)
+			}
+		})
 	}
 }
 
@@ -1272,39 +1257,6 @@ func TestStructDeepNestingSanity(t *testing.T) {
 	}
 }
 
-// TestStructRoundTrip_ByteArrayAndWhitespace pins the marshal/unmarshal
-// representation fixes: []byte round-trips as comma-separated decimals
-// (matching the parse side; the raw-string rendering made the same field fail
-// to read back), and string-slice elements with significant leading/trailing
-// whitespace survive (marshal quotes them; unmarshal trims only unquoted
-// elements).
-func TestStructRoundTrip_ByteArrayAndWhitespace(t *testing.T) {
-	type doc struct {
-		Raw  []byte
-		Tags []string
-	}
-	in := doc{Raw: []byte("hi!"), Tags: []string{"a ", " b", "c d"}}
-
-	out, err := Struct(in, "")
-	if err != nil {
-		t.Fatalf("Struct() error = %v", err)
-	}
-	if got := out["RAW"]; got != "104,105,33" {
-		t.Errorf("RAW = %q, want comma-decimal %q", got, "104,105,33")
-	}
-
-	var back doc
-	if err := StructInto(out, reflect.ValueOf(&back).Elem(), ""); err != nil {
-		t.Fatalf("StructInto() error = %v", err)
-	}
-	if string(back.Raw) != "hi!" {
-		t.Errorf("Raw = %v, want %q", back.Raw, "hi!")
-	}
-	if len(back.Tags) != 3 || back.Tags[0] != "a " || back.Tags[1] != " b" || back.Tags[2] != "c d" {
-		t.Errorf("Tags = %q, want %q (whitespace must survive the round trip)", back.Tags, in.Tags)
-	}
-}
-
 // TestStructInto_LooseBoolGrammar pins the library-wide boolean grammar in
 // the struct mapper: yes/no/on/off parse exactly as they do through GetBool
 // (strict strconv semantics previously made DEBUG=yes an error here).
@@ -1346,5 +1298,20 @@ func TestStructInto_LooseBoolGrammar(t *testing.T) {
 	out[key] = "maybe"
 	if err := StructInto(out, reflect.ValueOf(&struct{ Flag bool }{}).Elem(), ""); err == nil {
 		t.Error(`StructInto("maybe") succeeded, want invalid-boolean error`)
+	}
+}
+
+// TestMergeStructKeysCollision pins the sibling-merge collision guard
+// directly: a nested struct's flattened key landing on an already-assigned
+// key must error, naming the owning field, with the key masked.
+func TestMergeStructKeysCollision(t *testing.T) {
+	result := map[string]string{"A_B": "leaf"}
+	nested := map[string]string{"A_B": "nested"}
+	err := mergeStructKeys(result, nested, "Conflicting")
+	if err == nil {
+		t.Fatal("mergeStructKeys() error = nil, want the collision error")
+	}
+	if !strings.Contains(err.Error(), "Conflicting") || !strings.Contains(err.Error(), "[MASKED]") {
+		t.Errorf("error = %v, want the owning field name and the masked key", err)
 	}
 }

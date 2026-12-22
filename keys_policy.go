@@ -28,9 +28,11 @@ var DefaultKeyPattern *regexp.Regexp = nil
 // defaultForbiddenKeysSlice lists keys that could affect system behavior.
 // These keys are forbidden by default to prevent:
 //   - PATH injection attacks
-//   - Library preloading attacks (LD_PRELOAD, LD_LIBRARY_PATH, DYLD_*)
-//   - Shell escape attacks (SHELL, ENV, BASH_ENV, IFS)
-//   - Language-specific injection (PYTHONPATH, PERL5OPT, RUBYLIB, NODE_PATH)
+//   - Library preloading attacks (LD_PRELOAD, LD_LIBRARY_PATH, DYLD_* incl.
+//     DYLD_FALLBACK_LIBRARY_PATH / DYLD_FRAMEWORK_PATH)
+//   - Shell escape attacks (SHELL, ENV, BASH_ENV, IFS, ZDOTDIR)
+//   - Language-specific injection (PYTHONPATH, PYTHONHOME, PERL5OPT, PERL5DB,
+//     RUBYLIB, NODE_PATH)
 //   - Windows-specific injection vectors (COMSPEC, PATHEXT, SYSTEMROOT, WINDIR)
 //   - Runtime/VM code-execution option vectors (SEC-003, CWE-74/94):
 //     NODE_OPTIONS, JAVA_TOOL_OPTIONS, JDK_JAVA_OPTIONS, _JAVA_OPTIONS,
@@ -54,13 +56,18 @@ var defaultForbiddenKeysSlice = []string{
 	"LD_LIBRARY_PATH_64",
 	"DYLD_INSERT_LIBRARIES",
 	"DYLD_LIBRARY_PATH",
+	"DYLD_FALLBACK_LIBRARY_PATH",
+	"DYLD_FRAMEWORK_PATH",
 	"IFS",
 	"SHELL",
 	"ENV",
 	"BASH_ENV",
+	"ZDOTDIR",
 	"PERL5OPT",
 	"PERL5LIB",
+	"PERL5DB",
 	"PYTHONPATH",
+	"PYTHONHOME",
 	"PYTHONSTARTUP",
 	"PYTHONINSPECT",
 	"RUBYLIB",
@@ -79,6 +86,18 @@ var defaultForbiddenKeysSlice = []string{
 	"BASHOPTS",
 	"GIT_CONFIG_COUNT",
 	"GIT_PROXY_COMMAND",
+	// Same arbitrary-command / arbitrary-config class as the two above:
+	// GIT_SSH(_COMMAND) runs an arbitrary command for every fetch/push,
+	// GIT_CONFIG_PARAMETERS injects a full config list, GIT_CONFIG_GLOBAL /
+	// GIT_CONFIG_SYSTEM redirect the config files git reads, and
+	// GIT_ALLOW_PROTOCOL widens which transport handlers a crafted URL may
+	// invoke (ext:: command execution).
+	"GIT_SSH",
+	"GIT_SSH_COMMAND",
+	"GIT_CONFIG_PARAMETERS",
+	"GIT_CONFIG_GLOBAL",
+	"GIT_CONFIG_SYSTEM",
+	"GIT_ALLOW_PROTOCOL",
 	// Windows-specific injection vectors
 	"COMSPEC",
 	"PATHEXT",
@@ -88,7 +107,7 @@ var defaultForbiddenKeysSlice = []string{
 
 // defaultForbiddenSet is the prebuilt uppercase lookup set of
 // defaultForbiddenKeysSlice, shared read-only by every factory-built
-// validator with no custom ForbiddenKeys: building the ~100-entry map per
+// validator with no custom ForbiddenKeys: building the lookup map per
 // New/one-shot-parse construction cost an allocation-heavy walk on a path
 // Loaders pay once and the one-shot parse APIs pay on every call. The
 // Validator only reads the map, and nothing writes it after this init.

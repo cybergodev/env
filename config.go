@@ -3,6 +3,7 @@ package env
 import (
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/cybergodev/env/internal"
 )
@@ -21,12 +22,22 @@ type FileConfig struct {
 	OverwriteExisting bool
 	// AutoApply calls Apply automatically after loading files — the initial
 	// load in New and every subsequent LoadFiles call, not just construction.
+	// PARTIAL-APPLY DISCLOSURE: Apply is not transactional. If it fails
+	// midway (a Setenv error, or AuditFailClosed rejecting a lost audit
+	// event), the keys applied before the failure REMAIN in the process
+	// environment even though New/LoadFiles return an error and the loader
+	// is discarded — the same contract Apply itself documents. A constructor
+	// error therefore does not guarantee a pristine os.Environ; unwind
+	// manually (or design for the partial state) if that matters.
 	AutoApply bool
 }
 
 // ValidationConfig controls key and value validation.
 type ValidationConfig struct {
 	// RequiredKeys lists keys that must be present after loading. Validate returns ErrMissingRequired if any are missing.
+	// The parse-time check runs on the FINAL key set: with ExpandVariables
+	// enabled, a '${VAR:=default}' write-back satisfies a required VAR, the
+	// same key set the loader's post-load Validate() sees.
 	RequiredKeys []string
 	// AllowedKeys restricts which keys are permitted. Empty means all keys are allowed.
 	AllowedKeys []string
@@ -35,13 +46,12 @@ type ValidationConfig struct {
 	// KeyPattern is a custom regexp for validating key names. Nil uses the
 	// fast built-in byte-level check; DefaultConfig() seeds this field from
 	// the DefaultKeyPattern global (assign that global during init). The
-	// pattern may restrict keys
-	// to any namespace or shape (e.g. ^MYAPP_[A-Z0-9_]*$) — it does not have
-	// to match any particular sample key. Validate rejects only patterns
-	// that would accept unsafe keys: ones matching the empty string, keys
-	// starting with a digit, or keys containing '=', ':', newline or control
-	// characters (the .env emitter cannot round-trip those, see
-	// validateKeyPattern).
+	// pattern may restrict keys to any namespace or shape (e.g.
+	// ^MYAPP_[A-Z0-9_]*$) — it does not have to match any particular sample
+	// key. Validate rejects only patterns that would accept unsafe keys: ones
+	// matching the empty string, keys starting with a digit, or keys
+	// containing '=', ':', newline or control characters (the .env emitter
+	// cannot round-trip those, see validateKeyPattern).
 	KeyPattern *regexp.Regexp
 	// ValidateValues enables the validator's value checks on Set and
 	// structured (JSON/YAML) loads. With the built-in validator it no longer
@@ -65,10 +75,11 @@ type LimitsConfig struct {
 	MaxFileSize int64
 	// MaxVariables is the maximum number of variables per file. Timing note:
 	// the .env parser enforces this mid-parse (it fails on the first
-	// variable beyond the limit), while the JSON/YAML parsers check the
-	// flattened key count after the document is parsed and flattened — for
-	// those formats the fail-fast memory bounds during parsing are the
-	// YAML token cap and the JSON structural-node cap (see
+	// variable beyond the limit) and again on the EXPANDED key count, so
+	// '${VAR:=default}' write-backs are counted too; the JSON/YAML parsers
+	// check the flattened key count after the document is parsed and
+	// flattened — for those formats the fail-fast memory bounds during
+	// parsing are the YAML token cap and the JSON structural-node cap (see
 	// internal.HardMaxYAMLTokens / HardMaxJSONNodes), not this limit.
 	MaxVariables int
 	// MaxLineLength is the maximum allowed line length in bytes. Enforced
@@ -94,7 +105,11 @@ type JSONConfig struct {
 	// JSONNumberAsString renders JSON numbers as canonical decimal strings
 	// ("8080", "0.5"). When false, numbers still load but render with Go's
 	// default float formatting (fmt %v — 1e21 becomes "1e+21"). Numbers are
-	// never rejected.
+	// never rejected. PRECISION NOTE: JSON numbers are decoded through
+	// float64, so beyond its exact-integer range (±2^53, e.g. nanosecond
+	// timestamps or int64-scale IDs) the stored string is the canonical form
+	// of the ROUNDED value — store such values as JSON strings to preserve
+	// every digit (the marshal writer enforces the same boundary).
 	JSONNumberAsString bool
 	// JSONBoolAsString is retained for API symmetry with YAMLBoolAsString but
 	// has never affected output: a decoded JSON bool carries no raw source
@@ -200,19 +215,34 @@ type ComponentConfig struct {
 	// implementations must not hold resources that require release. The
 	// pooled uppercase-key set passed to ValidateRequired is copied before
 	// the call, so implementations may retain it.
+	// Reentrancy caveat: ValidateKey/ValidateValue/ValidateRequired run while
+	// the Loader holds its write lock (file loads) or read lock (Set fast
+	// path) — a callback that calls back into the SAME Loader's methods
+	// (Keys(), GetString, Set, LoadFiles, ...) self-deadlocks on the
+	// non-reentrant mutex. Same contract as AuditHandler below.
 	CustomValidator Validator
 	// CustomExpander replaces the built-in variable expander. Nil uses the default.
 	// Must be safe for concurrent use. It fully replaces the built-in
 	// expander's policy too: ExpansionScope (SEC-03) and the expansion
 	// depth/length limits are not applied to it — the custom implementation
 	// owns that enforcement. Lifecycle: like CustomValidator, the library
-	// never closes it.
+	// never closes it. Reentrancy caveat: same as CustomValidator — Expand
+	// runs while the Loader holds its write lock during file loads.
 	CustomExpander VariableExpander
 	// CustomAuditor replaces the built-in audit logger. Nil uses the default.
 	// Must be safe for concurrent use. Lifecycle: Loader.Close and
 	// YAMLDecoder.Close close it through the owned factory; the one-shot
 	// parse APIs (UnmarshalMapWithConfig, UnmarshalYAMLDocumentsWithConfig)
 	// never do.
+	//
+	// RAW-KEY CONTRACT: a custom auditor receives event keys VERBATIM — every
+	// masking and injection-safeguard of the built-in auditor (SEC-005 key
+	// masking, SanitizeKeyForLog control-character stripping) lives in that
+	// auditor and is NOT applied before forwarding. Rejected keys can carry
+	// attacker-chosen bytes, so a custom auditor that renders events as text
+	// MUST sanitize field content itself (internal.SanitizeKeyForLog
+	// semantics: strip C0/DEL, cap length) and apply key-aware masking, or
+	// its log stream can be forged (CWE-117) and leak sensitive key names.
 	CustomAuditor AuditLogger
 	// FileSystem overrides file system operations. Nil uses OSFileSystem. Useful for testing.
 	// Panic containment applies (see the ComponentConfig doc); LookupEnv has no
@@ -226,7 +256,10 @@ type ComponentConfig struct {
 	// a callback that calls back into the SAME Loader's mutating methods
 	// (Set/Delete/Close/LoadFiles) self-deadlocks on the non-reentrant mutex.
 	AuditHandler AuditHandler
-	// AuditEnabled activates audit logging for all loader operations.
+	// AuditEnabled activates audit logging for all loader operations —
+	// success and error events alike (error-path LogError calls are gated by
+	// the same flag, consistently across the built-in auditor and a
+	// CustomAuditor).
 	AuditEnabled bool
 	// AuditFailClosed makes lost audit events fail the operations that
 	// emitted them: with auditing enabled, a handler error, handler panic,
@@ -239,7 +272,9 @@ type ComponentConfig struct {
 	AuditFailClosed bool
 	// Prefix restricts processing to environment variables that start with this prefix.
 	// Matching is ASCII case-insensitive: Prefix "MyApp_" admits MYAPP_X and
-	// myapp_x as well.
+	// myapp_x as well. Scope note: Prefix filters FILE LOADS (which keys a
+	// file may contribute); Loader.Set and Delete are prefix-agnostic —
+	// Set("OTHER_KEY", ...) on a prefix-scoped loader stores OTHER_KEY.
 	Prefix string
 }
 
@@ -347,6 +382,20 @@ func validateKeyPattern(pattern *regexp.Regexp) error {
 	// probing a magic key only rejected legitimate namespace patterns
 	// (^MYAPP_[A-Z0-9_]*$). The predicate probes below carry the actual
 	// security requirements.
+
+	// SECURITY: the pattern must be explicitly anchored. MatchString is a
+	// SUBSTRING match: an unanchored pattern like "[A-Z_]+" passes every
+	// probe below yet accepts any key CONTAINING a match — "restart; rm -rf
+	// /tmp #x" carries no probed character and would enter the store (and,
+	// with AutoApply, the process environment). Requiring ^...$ makes the
+	// author's intent (whole-key match) the enforced behavior; construction
+	// fails loudly with the migration hint instead of silently widening the
+	// accepted key space.
+	s := pattern.String()
+	if !strings.HasPrefix(s, "^") || !strings.HasSuffix(s, "$") {
+		return newValidationError("KeyPattern", s, "require_anchored",
+			"key pattern must be anchored: start with '^' and end with '$' (e.g. ^MYAPP_[A-Z0-9_]+$)")
+	}
 
 	// Test that the pattern does not match empty strings
 	if pattern.MatchString("") {
@@ -579,7 +628,9 @@ func TestingConfig() Config {
 //
 //	cfg := env.ProductionConfig()
 //	cfg.FileConfig.Filenames = []string{"app.env"}
-//	cfg.ComponentConfig.AuditHandler = env.NewJSONAuditHandler(os.Stdout)
+//	// The JSON handler owns its writer: Close() closes it. Never hand it
+//	// os.Stdout/os.Stderr — a Loader.Close would close the process stream.
+//	cfg.ComponentConfig.AuditHandler = env.NewJSONAuditHandler(auditFile)
 //	loader, err := env.New(cfg)
 func ProductionConfig() Config {
 	cfg := DefaultConfig()
@@ -638,10 +689,17 @@ func validateConfigLimits(maxSize int64, maxLineLen, maxKeyLen, maxValLen, maxVa
 }
 
 // newValidationError creates a new ValidationError.
+//
+// SECURITY (SEC-007 parity): mask first, then sanitize the rendered value —
+// the same ordering internal.Validator.newValidationError applies. Today the
+// inputs are developer-controlled (pattern strings, numerals), but the
+// sanitize step bounds any future caller-supplied value so a control
+// character in Value cannot forge records in a text log the error is printed
+// to (CWE-117).
 func newValidationError(field, value, rule, message string) *ValidationError {
 	return &ValidationError{
 		Field:   field,
-		Value:   MaskSensitiveInString(value),
+		Value:   internal.SanitizeKeyForLog(MaskSensitiveInString(value)),
 		Rule:    rule,
 		Message: message,
 	}

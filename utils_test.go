@@ -481,58 +481,63 @@ func TestToMap(t *testing.T) {
 	}
 }
 
-func TestMarshalStruct_Marshaler(t *testing.T) {
-	t.Run("implements Marshaler interface", func(t *testing.T) {
-		m := &testMarshaler{data: "KEY=value\nPORT=8080"}
-		result, err := MarshalStruct(m)
-		if err != nil {
-			t.Fatalf("MarshalStruct() error = %v", err)
-		}
-		if result["KEY"] != "value" {
-			t.Errorf("result[\"KEY\"] = %q, want %q", result["KEY"], "value")
-		}
-		if result["PORT"] != "8080" {
-			t.Errorf("result[\"PORT\"] = %q, want %q", result["PORT"], "8080")
-		}
-	})
-}
-
+// TestMarshalStruct covers the struct-to-map direction: the Marshaler
+// interface branch (the whole value renders through MarshalEnv), a tagged
+// basic struct, and the empty struct.
 func TestMarshalStruct(t *testing.T) {
-	t.Run("basic struct", func(t *testing.T) {
-		type TestMarshalConfig struct {
-			Name string `env:"NAME"`
-			Port int    `env:"PORT"`
-		}
+	type TestMarshalConfig struct {
+		Name string `env:"NAME"`
+		Port int    `env:"PORT"`
+	}
 
-		c := TestMarshalConfig{
-			Name: "test",
-			Port: 8080,
-		}
+	tests := []struct {
+		name     string
+		marshal  func() (map[string]string, error)
+		wantKeys map[string]string // exact key expectations; nil for the empty row
+		wantLen  int
+	}{
+		{
+			name: "implements Marshaler interface",
+			marshal: func() (map[string]string, error) {
+				return MarshalStruct(&testMarshaler{data: "KEY=value\nPORT=8080"})
+			},
+			wantKeys: map[string]string{"KEY": "value", "PORT": "8080"},
+			wantLen:  2,
+		},
+		{
+			name: "basic struct",
+			marshal: func() (map[string]string, error) {
+				return MarshalStruct(&TestMarshalConfig{Name: "test", Port: 8080})
+			},
+			wantKeys: map[string]string{"NAME": "test", "PORT": "8080"},
+			wantLen:  2,
+		},
+		{
+			name: "empty struct",
+			marshal: func() (map[string]string, error) {
+				return MarshalStruct(&struct{}{})
+			},
+			wantKeys: nil,
+			wantLen:  0,
+		},
+	}
 
-		result, err := MarshalStruct(&c)
-		if err != nil {
-			t.Fatalf("MarshalStruct() error = %v", err)
-		}
-
-		if result["NAME"] != "test" {
-			t.Errorf("result[\"NAME\"] = %q, want %q", result["NAME"], "test")
-		}
-		if result["PORT"] != "8080" {
-			t.Errorf("result[\"PORT\"] = %q, want %q", result["PORT"], "8080")
-		}
-	})
-
-	t.Run("empty struct", func(t *testing.T) {
-		type TestEmptyMarshalConfig struct{}
-
-		result, err := MarshalStruct(&TestEmptyMarshalConfig{})
-		if err != nil {
-			t.Fatalf("MarshalStruct() error = %v", err)
-		}
-		if len(result) != 0 {
-			t.Errorf("result = %v, want empty map", result)
-		}
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := tt.marshal()
+			if err != nil {
+				t.Fatalf("MarshalStruct() error = %v", err)
+			}
+			if len(result) != tt.wantLen {
+				t.Fatalf("len(result) = %d, want %d (%v)", len(result), tt.wantLen, result)
+			}
+			for k, want := range tt.wantKeys {
+				if result[k] != want {
+					t.Errorf("result[%q] = %q, want %q", k, result[k], want)
+				}
+			}
+		})
+	}
 }
 
 // ============================================================================
@@ -1130,64 +1135,78 @@ func TestComponentFactory_Validator(t *testing.T) {
 // Integration Tests with Loader
 // ============================================================================
 
-func TestLoader_New_WithMinimalCustomValidatorAndRequiredKeys(t *testing.T) {
-	fs := newTestFileSystem()
-	fs.files["test.env"] = "EXISTING_KEY=value"
-
-	cfg := DefaultConfig()
-	cfg.FileSystem = fs
-	cfg.Filenames = []string{"test.env"}
-	cfg.RequiredKeys = []string{"REQUIRED_KEY"}
-	cfg.CustomValidator = &minimalMockValidator{} // Returns ErrValidateRequiredUnsupported
-
-	// New() should fail because ValidateRequired is called during file parsing
-	// and minimalMockValidator returns ErrValidateRequiredUnsupported
-	_, err := New(cfg)
-	if !errors.Is(err, ErrValidateRequiredUnsupported) {
-		t.Errorf("New() error = %v, want ErrValidateRequiredUnsupported", err)
+// TestLoader_CustomValidatorRequiredCapability pins the minimal-validator
+// capability contract end to end: a validator without HasRequiredKeys support
+// surfaces ErrValidateRequiredUnsupported wherever RequiredKeys must be
+// checked (during New with files, or later via Validate), while a full
+// validator never returns the unsupported sentinel.
+func TestLoader_CustomValidatorRequiredCapability(t *testing.T) {
+	tests := []struct {
+		name string
+		// validator is installed as cfg.CustomValidator.
+		validator Validator
+		// filenames controls whether New() parses files (required-check
+		// fires during New) or nothing (it fires during Validate).
+		filenames []string
+		// wantNewErr is the sentinel New() must match; nil means New must
+		// succeed and the assertion moves to Validate().
+		wantNewErr error
+		// wantValidateUnsupported: after a successful New, Validate() must
+		// (true) or must not (false) match ErrValidateRequiredUnsupported.
+		wantValidateUnsupported bool
+	}{
+		{
+			name:                    "minimal validator fails New when required keys must be checked",
+			validator:               &minimalMockValidator{},
+			filenames:               []string{"test.env"},
+			wantNewErr:              ErrValidateRequiredUnsupported,
+			wantValidateUnsupported: true,
+		},
+		{
+			name:                    "minimal validator defers unsupported error to Validate without files",
+			validator:               &minimalMockValidator{},
+			filenames:               []string{},
+			wantValidateUnsupported: true,
+		},
+		{
+			name:                    "full validator never reports the unsupported sentinel",
+			validator:               &fullMockValidator{},
+			filenames:               []string{"test.env"},
+			wantValidateUnsupported: false,
+		},
 	}
-}
 
-func TestLoader_New_WithMinimalCustomValidatorNoFiles(t *testing.T) {
-	// When no files are loaded, ValidateRequired is not called during New()
-	cfg := DefaultConfig()
-	cfg.Filenames = []string{} // No files to load
-	cfg.CustomValidator = &minimalMockValidator{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fs := newTestFileSystem()
+			fs.files["test.env"] = "EXISTING_KEY=value"
 
-	loader, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	defer func() { _ = loader.Close() }() // best-effort cleanup
+			cfg := DefaultConfig()
+			cfg.FileSystem = fs
+			cfg.Filenames = tt.filenames
+			cfg.RequiredKeys = []string{"REQUIRED_KEY"}
+			cfg.CustomValidator = tt.validator
 
-	// Validate() should still return ErrValidateRequiredUnsupported
-	err = loader.Validate()
-	if !errors.Is(err, ErrValidateRequiredUnsupported) {
-		t.Errorf("Validate() error = %v, want ErrValidateRequiredUnsupported", err)
-	}
-}
+			loader, err := New(cfg)
+			if tt.wantNewErr != nil {
+				if !errors.Is(err, tt.wantNewErr) {
+					t.Errorf("New() error = %v, want errors.Is(err, %v)", err, tt.wantNewErr)
+				}
+				if err == nil {
+					_ = loader.Close() // best-effort cleanup
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+			defer func() { _ = loader.Close() }() // best-effort cleanup
 
-func TestLoader_Validate_WithFullCustomValidator(t *testing.T) {
-	fs := newTestFileSystem()
-	fs.files["test.env"] = "EXISTING_KEY=value"
-
-	cfg := DefaultConfig()
-	cfg.FileSystem = fs
-	cfg.Filenames = []string{"test.env"}
-	cfg.RequiredKeys = []string{"REQUIRED_KEY"}
-	cfg.CustomValidator = &fullMockValidator{} // Implements full Validator
-
-	loader, err := New(cfg)
-	if err != nil {
-		t.Fatalf("New() error = %v", err)
-	}
-	defer func() { _ = loader.Close() }() // best-effort cleanup
-
-	// Validate() should NOT return ErrValidateRequiredUnsupported
-	// (it may return a different error from the fullMockValidator, but not the unsupported error)
-	err = loader.Validate()
-	if errors.Is(err, ErrValidateRequiredUnsupported) {
-		t.Errorf("Validate() should not return ErrValidateRequiredUnsupported for full validator, got %v", err)
+			err = loader.Validate()
+			if got := errors.Is(err, ErrValidateRequiredUnsupported); got != tt.wantValidateUnsupported {
+				t.Errorf("Validate() = %v, want errors.Is(err, ErrValidateRequiredUnsupported) = %v", err, tt.wantValidateUnsupported)
+			}
+		})
 	}
 }
 
@@ -1725,31 +1744,33 @@ func TestUnmarshalMap_YAMLSequenceRootAndSingleQuotes(t *testing.T) {
 // entry points: a leading EF BB BF (Windows Notepad / PowerShell Out-File
 // default) previously made the .env first key fail validation with a
 // misleading non-ASCII error and made JSON error as invalid syntax.
+// TestUnmarshalMap_BOMStripped pins that a UTF-8 BOM is stripped at every
+// format entry point instead of corrupting the first key.
 func TestUnmarshalMap_BOMStripped(t *testing.T) {
 	const bom = "\xEF\xBB\xBF"
 
-	m, err := UnmarshalMap(bom + "KEY=value\n")
-	if err != nil {
-		t.Fatalf("UnmarshalMap(.env with BOM) error = %v", err)
-	}
-	if m["KEY"] != "value" {
-		t.Errorf("KEY = %q, want %q", m["KEY"], "value")
-	}
-
-	m, err = UnmarshalMap(bom+`{"a":"b"}`, FormatJSON)
-	if err != nil {
-		t.Fatalf("UnmarshalMap(JSON with BOM) error = %v", err)
-	}
-	if m["A"] != "b" {
-		t.Errorf("A = %q, want %q", m["A"], "b")
+	tests := []struct {
+		name    string
+		data    string
+		format  FileFormat
+		wantKey string
+		want    string
+	}{
+		{"env", bom + "KEY=value\n", FormatAuto, "KEY", "value"},
+		{"json", bom + `{"a":"b"}`, FormatJSON, "A", "b"},
+		{"yaml", bom + "a: b\n", FormatYAML, "A", "b"},
 	}
 
-	m, err = UnmarshalMap(bom+"a: b\n", FormatYAML)
-	if err != nil {
-		t.Fatalf("UnmarshalMap(YAML with BOM) error = %v", err)
-	}
-	if m["A"] != "b" {
-		t.Errorf("A = %q, want %q", m["A"], "b")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m, err := UnmarshalMap(tt.data, tt.format)
+			if err != nil {
+				t.Fatalf("UnmarshalMap(%s with BOM) error = %v", tt.name, err)
+			}
+			if m[tt.wantKey] != tt.want {
+				t.Errorf("%s = %q, want %q", tt.wantKey, m[tt.wantKey], tt.want)
+			}
+		})
 	}
 }
 
@@ -1830,13 +1851,6 @@ func TestUnmarshalMap_YAMLOddIndents(t *testing.T) {
 	}
 }
 
-// TestUnmarshalMap_FormatAutoDetection pins the auto-detection fixes: the
-// separator that appears FIRST wins (an .env assignment whose value contains
-// ": " classifies as .env; a YAML mapping whose value contains "="
-// classifies as YAML), and a bare "key:" line with an empty value — the
-// canonical start of a YAML block — classifies as YAML instead of falling
-// through to .env.
-
 // TestUnmarshalMap_MaxDepthOneLoadsFlatDocuments pins the depth clamp: a
 // literal JSONMaxDepth/YAMLMaxDepth of 1 passes Config.Validate, but the
 // flattener checks depth at entry for every value (leaves sit at walker
@@ -1876,15 +1890,6 @@ func TestUnmarshalMap_MaxDepthOneLoadsFlatDocuments(t *testing.T) {
 // Component boundary unit pins (FIX-001 coverage pass)
 // ============================================================================
 
-// keyOnlyValidator implements only internal.KeyValidator, so the factory's
-// cached-adapter builder must take its minimal-validator wrapper branch.
-type keyOnlyValidator struct{ called bool }
-
-func (v *keyOnlyValidator) ValidateKey(string) error {
-	v.called = true
-	return nil
-}
-
 // TestComponentFactory_Adapters_MinimalComponents drives the cached-adapter
 // builders' fallback branches directly: a factory holding minimal components
 // (which construction never produces, since customs are wrapped and built-ins
@@ -1895,7 +1900,9 @@ func TestComponentFactory_Adapters_MinimalComponents(t *testing.T) {
 	factory := cfg.buildComponentFactory()
 	defer func() { _ = factory.Close() }() // best-effort cleanup
 
-	factory.validator = &keyOnlyValidator{}
+	// mockLineKeyValidator implements only ValidateKey, so the factory's
+	// cached-adapter builder must take its minimal-validator wrapper branch.
+	factory.validator = &mockLineKeyValidator{}
 	v := factory.buildValidatorAdapter()
 	if _, ok := v.(*validatorInterfaceWrapper); !ok {
 		t.Fatalf("buildValidatorAdapter() = %T, want *validatorInterfaceWrapper", v)
@@ -2061,5 +2068,31 @@ func TestUnmarshalYAMLDocumentsWithConfig_ZeroAndFactoryError(t *testing.T) {
 	}
 	if !closed {
 		t.Error("parser returned alongside the factory error was not closed")
+	}
+}
+
+// TestUnmarshalYAMLDocumentsWithConfig_NilParserFromFactory pins the
+// nil-parser containment contract: a registered YAML factory that returns
+// (nil, nil) is wrapped like any custom parser, so the nil inner surfaces as
+// a contained panic-error from the one-shot API — never a process crash.
+func TestUnmarshalYAMLDocumentsWithConfig_NilParserFromFactory(t *testing.T) {
+	if err := ForceRegisterParser(FormatYAML, func(cfg Config, factory *ComponentFactory) (EnvParser, error) {
+		return nil, nil // user error: a factory without a parser
+	}); err != nil {
+		t.Fatalf("ForceRegisterParser() error = %v", err)
+	}
+	defer func() {
+		// Restore the built-in YAML parser — the registry is process-global.
+		_ = ForceRegisterParser(FormatYAML, func(cfg Config, factory *ComponentFactory) (EnvParser, error) {
+			return newYAMLParserWithFactory(cfg, factory)
+		})
+	}()
+
+	_, err := UnmarshalYAMLDocumentsWithConfig(DefaultConfig(), "a: 1\n")
+	if err == nil {
+		t.Fatal("UnmarshalYAMLDocumentsWithConfig() error = nil, want the contained nil-parser error")
+	}
+	if !strings.Contains(err.Error(), "panicked") {
+		t.Errorf("error = %v, want a contained panic error naming the nil inner", err)
 	}
 }

@@ -115,6 +115,31 @@ type Lexer struct {
 	tokenHead int     // Consumption index into tokens (see NextToken)
 	buffered  bool    // Whether we have buffered tokens
 	eof       bool    // Whether we've reached EOF
+	// rootPending arms per-document root-column adoption: the first
+	// structural token of a document fixes that document's root column as
+	// the stack base (indents[0]), so a uniformly indented document dedents
+	// back to its own first column instead of failing the exact-match rule
+	// against a hardcoded base of 0. Blank and comment lines never adopt.
+	rootPending bool
+	// isKeyStart per-line index (see isKeyStart for the soundness argument).
+	// keyScanLine is the line the index was built for (-1 = none);
+	// keyScanColons holds the absolute offsets of every bare `": "` separator
+	// on that line, sorted; keyScanSpans holds the quoted spans the scan
+	// skips (including in-flow JSON strings), sorted by start. keyScanColon /
+	// keyScanSpanIdx are moving read cursors into those slices. Slices reset
+	// per line and are dropped at release when oversized (pool hygiene).
+	keyScanLine    int
+	keyScanColons  []int
+	keyScanSpans   []keyScanSpan
+	keyScanColon   int // moving read index into keyScanColons
+	keyScanSpanIdx int // moving read index into keyScanSpans
+}
+
+// keyScanSpan is one quoted region isKeyStart's scan skips over, as absolute
+// input offsets [start, end] with end pointing at the closing quote.
+type keyScanSpan struct {
+	start int
+	end   int
 }
 
 // newYAMLLexer creates a lexer over a byte slice without copying it.
@@ -133,14 +158,27 @@ func newYAMLLexer(input []byte) *Lexer {
 	l.pos = 0
 	l.line = 1
 	l.column = 1
-	l.indent = 0
-	l.indents = l.indents[:1]
-	l.indents[0] = 0
+	l.resetDocumentRoot()
 	l.tokens = l.tokens[:0]
 	l.tokenHead = 0
 	l.buffered = false
 	l.eof = false
+	l.keyScanLine = -1
+	l.keyScanColons = l.keyScanColons[:0]
+	l.keyScanSpans = l.keyScanSpans[:0]
+	l.keyScanColon = 0
 	return l
+}
+
+// resetDocumentRoot re-arms root-column adoption: the stack returns to a
+// single unseeded base and the next structural token re-fixes the root.
+// Called when a document begins (lexer reset, a '---'/'...' marker) so each
+// document carries its own root column, never the previous document's.
+func (l *Lexer) resetDocumentRoot() {
+	l.indents = l.indents[:1]
+	l.indents[0] = 0
+	l.indent = 0
+	l.rootPending = true
 }
 
 // maxPooledLexerTokens bounds the retained buffered-token slice. The queue
@@ -166,6 +204,19 @@ func (l *Lexer) release() {
 	} else {
 		clear(l.tokens[:cap(l.tokens)])
 		l.tokens = l.tokens[:0]
+	}
+	// The key-scan index scales with the line that produced it; keep only
+	// reasonably sized slices pooled (same hygiene as the token slice).
+	if cap(l.keyScanColons) > maxPooledLexerTokens {
+		l.keyScanColons = nil
+	} else {
+		l.keyScanColons = l.keyScanColons[:0]
+	}
+	if cap(l.keyScanSpans) > maxPooledLexerTokens {
+		l.keyScanSpans = nil
+	} else {
+		clear(l.keyScanSpans[:cap(l.keyScanSpans)])
+		l.keyScanSpans = l.keyScanSpans[:0]
 	}
 	l.tokenHead = 0
 	lexerPool.Put(l)
@@ -264,6 +315,15 @@ func (l *Lexer) nextToken() (Token, error) {
 		return l.scanComment()
 	}
 
+	// First structural content of a document fixes that document's root
+	// column as the stack base (rootPending). Comments and document markers
+	// carry no structure and never adopt; everything past this point (dash,
+	// key, scalar) does. l.column is 1-based, the stack holds 0-based widths.
+	if l.rootPending {
+		l.indents[0] = l.column - 1
+		l.rootPending = false
+	}
+
 	// Handle array item
 	if ch == '-' && l.isDashStart() {
 		if err := l.checkSameLineKeyDash(); err != nil {
@@ -312,6 +372,15 @@ func (l *Lexer) handleNewline() (Token, error) {
 
 	// Count indentation of next line
 	newIndent := 0
+	// Cached verdict of lineHasContentAfter for the current line's
+	// whitespace run: 1 = content ahead, 0 = whitespace-only line, -1 =
+	// not yet computed. The scan runs to the line break, so its answer is
+	// IDENTICAL for every whitespace position on the same line — evaluating
+	// it once per run instead of once per tab removed a quadratic scan
+	// (a whitespace-only line of T tabs cost Σ(T−p) ≈ T²/2 byte comparisons;
+	// 1000 such 8KB lines burned ~15-35s of CPU at default limits with no
+	// error raised — CWE-407). Reset on every line crossing.
+	contentAfter := -1
 countLoop:
 	for l.pos < len(l.input) {
 		switch ch := l.input[l.pos]; ch {
@@ -325,7 +394,14 @@ countLoop:
 			// nested tab-indented lines by aliasing columns, diverging from
 			// every real YAML parser (which rejects the file). Whitespace-only
 			// lines keep tolerating tabs — they carry no structure.
-			if l.lineHasContentAfter() {
+			if contentAfter < 0 {
+				if l.lineHasContentAfter() {
+					contentAfter = 1
+				} else {
+					contentAfter = 0
+				}
+			}
+			if contentAfter == 1 {
 				return Token{}, &YAMLError{
 					Line:   l.line,
 					Column: l.column,
@@ -344,10 +420,20 @@ countLoop:
 			l.line++
 			l.column = 1
 			newIndent = 0
+			contentAfter = -1
 		default:
 			// Any other character ends the indentation run.
 			break countLoop
 		}
+	}
+
+	// Whitespace-only tail (interior blank lines were consumed above; this is
+	// the trailing run before EOF): there is no content line for the stack to
+	// push or pop against. Treating it as a "line at column 0" would
+	// dedent-fail the exact-match rule whenever the document's root column is
+	// > 0; the EOF path pops at most one pending dedent itself.
+	if l.pos >= len(l.input) {
+		return Token{Type: TokenNewline, Line: startLine, Column: l.column}, nil
 	}
 
 	// The indent stack holds RAW column counts; a token's level is its
@@ -365,6 +451,22 @@ countLoop:
 	// attached to the level it is written at.
 	if l.pos < len(l.input) && l.input[l.pos] == '#' {
 		return Token{Type: TokenNewline, Line: startLine, Column: l.column}, nil
+	}
+
+	// No root column yet (blank lines ahead of the first content): no level
+	// can push or pop — the next structural token adopts the root instead.
+	if l.rootPending {
+		return Token{Type: TokenNewline, Line: startLine, Column: l.column}, nil
+	}
+	// A document-marker line ends the current document whatever its root
+	// column: drop every level and re-arm adoption for the next document.
+	// Without this, a column-0 marker dedent-fails the exact-match rule when
+	// the finished document's root was indented.
+	if l.pos < len(l.input) {
+		if ch := l.input[l.pos]; (ch == '-' && l.isDocumentStart()) || (ch == '.' && l.isDocumentEnd()) {
+			l.resetDocumentRoot()
+			return Token{Type: TokenNewline, Line: startLine, Column: l.column}, nil
+		}
 	}
 
 	currentColumn := l.indents[len(l.indents)-1]
@@ -389,16 +491,27 @@ countLoop:
 		return Token{Type: TokenNewline, Line: startLine, Column: l.column}, nil
 	} else if newIndent < currentColumn {
 		// Dedent by column: pop every deeper column, then resume at the
-		// enclosing column — or push the new intermediate column as a fresh
-		// sibling level (dedenting from 4 to 3 over a stacked 2 stays at
-		// depth 2, which YAML's column-based nesting requires). Dedents
-		// emitted per NET depth change, not per pop.
+		// enclosing column. Dedents are emitted per NET depth change, not per
+		// pop.
 		oldDepth := len(l.indents) - 1
 		for len(l.indents) > 1 && l.indents[len(l.indents)-1] > newIndent {
 			l.indents = l.indents[:len(l.indents)-1]
 		}
-		if l.indents[len(l.indents)-1] < newIndent {
-			l.indents = append(l.indents, newIndent)
+		// SECURITY: after popping, the dedent column must match the column of
+		// an enclosing level exactly. A column matching no level is malformed
+		// YAML that yaml.v3 and PyYAML reject; the previous leniency pushed a
+		// fresh intermediate level instead, silently re-parenting the key
+		// INSIDE the enclosing map a reader sees it outside of — a crafted
+		// document could thereby smuggle a key into a namespace its visible
+		// structure excludes it from.
+		if top := l.indents[len(l.indents)-1]; top != newIndent {
+			return Token{}, &YAMLError{
+				Line:   l.line,
+				Column: newIndent + 1,
+				Message: fmt.Sprintf(
+					"dedent to column %d does not match any enclosing indentation level (expected %d)",
+					newIndent+1, top+1),
+			}
 		}
 		newDepth := len(l.indents) - 1
 		l.indent = newDepth
@@ -485,6 +598,12 @@ func (l *Lexer) isDocumentStart() bool {
 }
 
 // scanDocumentStart scans a document separator.
+//
+// Invariant: a marker is only dispatched from a fresh root state — input
+// start, or right after handleNewline's marker branch ran resetDocumentRoot
+// — so this scanner performs no stack reset of its own. A new dispatch path
+// for markers must preserve that premise or re-arm the root explicitly
+// (same contract applies to scanDocumentEnd).
 func (l *Lexer) scanDocumentStart() (Token, error) {
 	startCol := l.column
 	l.pos += 3
@@ -560,40 +679,174 @@ func (l *Lexer) scanDash() (Token, error) {
 	return Token{Type: TokenDash, Line: l.line, Column: startCol, Indent: l.indent}, nil
 }
 
-// isKeyStart checks if we're at the start of a key.
+// isKeyStart checks if we're at the start of a key, answering from a
+// per-line index before falling back to the direct scan.
+//
+// The underlying scan runs to the FIRST flow-depth-0 ": " or the line break.
+// nextToken dispatches it once per token, so a line holding N quoted scalars
+// and no later separator re-scanned the identical remainder N times — O(N·L)
+// byte comparisons per line (CWE-407), the same quadratic class as the
+// whitespace-only-line scan fixed in handleNewline.
+//
+// The index (buildKeyScanIndex) records, in ONE pass over the current line,
+// every bare separator colon and every quoted span the scan would skip. The
+// answer for a dispatch at pos is then "first bare colon at or after pos" —
+// O(1) amortized via the moving keyScanColon cursor. This is sound only
+// while pos sits OUTSIDE every recorded span: from a clean (depth 0, outside
+// all spans) state the scan's behavior on the suffix is position-independent.
+// Token boundaries always satisfy that (tokens end at depth-0 separators,
+// quoted-scalar ends, dashes or line breaks), with ONE exception: the plain
+// value scan is quote-blind and can cut at a ':' that the index saw inside a
+// quoted span, so the next dispatch lands strictly INSIDE a span — those
+// positions fall back to the direct scan (scanKeyStart), which reproduces
+// the historical behavior exactly. A position exactly AT a span start takes
+// the fast path: the same skip fires there as fired when the index was
+// built.
+func (l *Lexer) isKeyStart() bool {
+	if l.keyScanLine != l.line {
+		l.buildKeyScanIndex()
+	}
+	// Advance the span cursor past spans that ended before pos; dispatch
+	// positions are monotonically advancing, so this is O(1) amortized.
+	for l.keyScanSpanIdx < len(l.keyScanSpans) && l.keyScanSpans[l.keyScanSpanIdx].end < l.pos {
+		l.keyScanSpanIdx++
+	}
+	if l.keyScanSpanIdx < len(l.keyScanSpans) {
+		span := l.keyScanSpans[l.keyScanSpanIdx]
+		if span.start < l.pos && l.pos <= span.end {
+			verdict, _ := l.scanKeyStart()
+			return verdict
+		}
+	}
+	for l.keyScanColon < len(l.keyScanColons) && l.keyScanColons[l.keyScanColon] < l.pos {
+		l.keyScanColon++
+	}
+	return l.keyScanColon < len(l.keyScanColons)
+}
+
+// skipQuotedOnLine returns the offset of the closing quote for the quoted
+// span opening at s[i], or -1 when no closing quote exists before the line
+// break. A backslash cannot escape a line break: the scan stops at the
+// backslash so the closing check fails. Shared by scanKeyStart and
+// buildKeyScanIndex so the skip rules cannot drift.
+func skipQuotedOnLine(s []byte, i int, quote byte) int {
+	j := i + 1
+	for j < len(s) {
+		c := s[j]
+		if c == quote || c == '\n' || c == '\r' {
+			break
+		}
+		if c == '\\' {
+			if j+1 < len(s) && (s[j+1] == '\n' || s[j+1] == '\r') {
+				break
+			}
+			j++
+		}
+		j++
+	}
+	if j < len(s) && s[j] == quote {
+		return j
+	}
+	return -1
+}
+
+// buildKeyScanIndex walks the current line once and records every bare
+// `": "` separator and every quoted span the key-start scan skips, seeding
+// the per-line index isKeyStart answers from. The walk is byte-for-byte the
+// same state machine as scanKeyStart (via the shared skipQuotedOnLine
+// helper); it merely records instead of stopping at the first separator.
+func (l *Lexer) buildKeyScanIndex() {
+	l.keyScanLine = l.line
+	l.keyScanColons = l.keyScanColons[:0]
+	l.keyScanSpans = l.keyScanSpans[:0]
+	l.keyScanColon = 0
+	l.keyScanSpanIdx = 0
+
+	braceDepth := 0
+	for i := l.pos; i < len(l.input); i++ {
+		ch := l.input[i]
+		if ch == '\n' || ch == '\r' {
+			return
+		}
+		// A '#' after whitespace starts a trailing comment: nothing at or
+		// beyond it can be a key separator on this line (scanKey truncates at
+		// the same point). Without this, a ": " inside the comment counted as
+		// a separator, the line degraded to an empty-value key, and the
+		// comment's content was silently dropped.
+		if braceDepth == 0 && ch == '#' && isCommentStart(l.input, i) {
+			return
+		}
+		if braceDepth > 0 && ch == '"' {
+			// JSON string inside the flow region (see scanKeyStart): record
+			// the skipped span, or continue byte-wise when unterminated.
+			if end := skipQuotedOnLine(l.input, i, '"'); end != -1 {
+				l.keyScanSpans = append(l.keyScanSpans, keyScanSpan{i, end})
+				i = end
+				continue
+			}
+			continue
+		}
+		if ch == ':' && braceDepth == 0 {
+			if i+1 >= len(l.input) {
+				l.keyScanColons = append(l.keyScanColons, i)
+				return
+			}
+			next := l.input[i+1]
+			if next == ' ' || next == '\t' || next == '\n' || next == '\r' {
+				l.keyScanColons = append(l.keyScanColons, i)
+			}
+			continue
+		}
+		// Quoted key at flow depth 0 (see scanKeyStart): a span only when a
+		// closing quote exists on this line.
+		if braceDepth == 0 && (ch == '"' || ch == '\'') {
+			if end := skipQuotedOnLine(l.input, i, ch); end != -1 {
+				l.keyScanSpans = append(l.keyScanSpans, keyScanSpan{i, end})
+				i = end
+			}
+			continue
+		}
+		if ch == '{' || ch == '[' {
+			braceDepth++
+		} else if (ch == '}' || ch == ']') && braceDepth > 0 {
+			braceDepth--
+		}
+	}
+}
+
+// scanKeyStart performs the full key-start scan for isKeyStart: whether a
+// flow-depth-0 key separator lies ahead on this line, and its offset. It is
+// the fallback for dispatch positions strictly inside a quoted span, where
+// the per-line index is not sound (see isKeyStart).
 //
 // A ':' followed by whitespace only qualifies as the key separator at flow
 // depth 0. Inside an inline JSON/flow region ({"a": 1}) the separator is
 // data, so a value that merely embeds such a region — e.g. a cookie string
 // carrying g_state={"i_l": 0} — must not be misread as a key.
-func (l *Lexer) isKeyStart() bool {
+func (l *Lexer) scanKeyStart() (bool, int) {
 	// Look for a colon before newline
 	braceDepth := 0
 	for i := l.pos; i < len(l.input); i++ {
 		ch := l.input[i]
 		if ch == '\n' || ch == '\r' {
-			return false
+			return false, -1
+		}
+		// Same trailing-comment rule as buildKeyScanIndex (the shared
+		// state-machine discipline): at flow depth 0 a '#' after whitespace
+		// ends the key-start scan — scanKey truncates the key at the same
+		// point, so a separator inside the comment is unreachable.
+		if braceDepth == 0 && ch == '#' && isCommentStart(l.input, i) {
+			return false, -1
 		}
 		if braceDepth > 0 && ch == '"' {
 			// JSON string inside the flow region: skip it so braces and
 			// colons within the string do not affect depth tracking. The
-			// skip is bounded by the line: an unterminated string must not
-			// swallow the rest of the input. On a line break we back up so
-			// the outer loop observes it and returns false.
-			i++
-			for i < len(l.input) {
-				c := l.input[i]
-				if c == '"' {
-					break
-				}
-				if c == '\n' || c == '\r' {
-					i-- // let the outer loop see the line break
-					break
-				}
-				if c == '\\' {
-					i++
-				}
-				i++
+			// skip is bounded by the line (skipQuotedOnLine): an unterminated
+			// string must not swallow the rest of the input — with no closing
+			// quote the scan continues byte-wise, and the outer loop observes
+			// the line break itself.
+			if end := skipQuotedOnLine(l.input, i, '"'); end != -1 {
+				i = end
 			}
 			continue
 		}
@@ -608,11 +861,11 @@ func (l *Lexer) isKeyStart() bool {
 			// error (see the parser's mapping-context checks).
 			if braceDepth == 0 {
 				if i+1 >= len(l.input) {
-					return true
+					return true, i
 				}
 				next := l.input[i+1]
 				if next == ' ' || next == '\t' || next == '\n' || next == '\r' {
-					return true
+					return true, i
 				}
 			}
 			continue
@@ -627,20 +880,8 @@ func (l *Lexer) isKeyStart() bool {
 		// colon check classifies the line as a key, and the quote-bearing
 		// key then fails key validation — loud, not silent.
 		if braceDepth == 0 && (ch == '"' || ch == '\'') {
-			quote := ch
-			j := i + 1
-			for j < len(l.input) {
-				c := l.input[j]
-				if c == quote || c == '\n' || c == '\r' {
-					break
-				}
-				if c == '\\' {
-					j++
-				}
-				j++
-			}
-			if j < len(l.input) && l.input[j] == quote {
-				i = j // skip past the closing quote; i++ moves beyond it
+			if end := skipQuotedOnLine(l.input, i, ch); end != -1 {
+				i = end // skip past the closing quote; i++ moves beyond it
 			}
 		}
 		if ch == '{' || ch == '[' {
@@ -649,7 +890,7 @@ func (l *Lexer) isKeyStart() bool {
 			braceDepth--
 		}
 	}
-	return false
+	return false, -1
 }
 
 // scanKey scans a key token.
@@ -868,7 +1109,21 @@ func (l *Lexer) scanValue() (Token, error) {
 			break
 		}
 		if inJSONString {
+			// SECURITY/correctness: the escape-pair skip must not swallow a
+			// line break. A '\\' directly before '\n'/'\r' is not a supported
+			// continuation — treating it as one embedded a raw newline in the
+			// stored value (the only plain path that could) and desynced the
+			// line counter for every later token. Same rejection vocabulary
+			// as scanQuotedString's cross-line check (yaml_lexer.go:1293).
 			if ch == '\\' && l.pos+1 < len(l.input) {
+				next := l.input[l.pos+1]
+				if next == '\n' || next == '\r' {
+					return Token{}, &YAMLError{
+						Line:    l.line,
+						Column:  l.column,
+						Message: "unterminated string: a quoted scalar cannot span lines (an escaped line break is not a supported continuation)",
+					}
+				}
 				l.pos++
 				l.column++
 			}

@@ -67,6 +67,12 @@ type VariableExpander = internal.VariableExpander
 type EnvParser interface {
 	// Parse reads and parses environment variables from an io.Reader.
 	// The filename parameter is used for error messages and audit logging.
+	//
+	// Reentrancy caveat: Parse runs while the Loader holds its WRITE lock
+	// during LoadFiles/New — a parser that calls back into the SAME Loader
+	// (GetString, Set, Keys, LoadFiles, ...) self-deadlocks on the
+	// non-reentrant mutex, the same contract documented for CustomValidator,
+	// CustomExpander, AuditHandler and injected FileSystem.
 	Parse(r io.Reader, filename string) (map[string]string, error)
 }
 

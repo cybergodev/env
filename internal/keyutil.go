@@ -150,9 +150,12 @@ func getShard(key string) *internShard {
 // internFrontSlots is the slot count of the lock-free front cache in front of
 // the sharded intern maps. It must be a power of two (slot selection masks).
 // Slots are filled once and never displaced (see InternKeyBytes), so the
-// count is sized to keep fill-time collisions rare for realistic key counts
-// (~5 colliding pairs per 100 keys at 1024 slots; 8KB of static storage).
-const internFrontSlots = 1024
+// count is sized to keep fill-time collisions rare for realistic key counts.
+// A collision routes that key to the locked shard path on EVERY call for the
+// life of the cache, so the slot count is set for whole-document key sets
+// (~1% colliding keys per 500-key .env at 4096 slots; 32KB of static
+// storage — the previous 1024 slots collided for ~25% of a 500-key file).
+const internFrontSlots = 4096
 
 // internFront is a direct-mapped atomic cache indexed by an independent
 // position-dependent hash of the key bytes. A hit returns without touching the

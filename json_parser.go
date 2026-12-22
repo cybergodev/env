@@ -25,6 +25,10 @@ func newJSONParserWithFactory(cfg Config, factory *ComponentFactory) (*jsonParse
 		BoolAsString:     cfg.JSONBoolAsString,
 		MaxDepth:         normalizeStructuredDepth(cfg.JSONMaxDepth),
 		DuplicateKey:     cfg.DuplicateKeyPolicy,
+		// In-flight entry bound: fail fast inside the flattener instead of
+		// building ~1300×-amplified transient heap the post-flatten
+		// MaxVariables check only then rejects (CWE-400).
+		MaxEntries: cfg.MaxVariables,
 	}
 	return &jsonParser{
 		structuredParserConfig: newStructuredParserConfig(cfg, factory),
@@ -38,6 +42,7 @@ func newJSONParserWithFactory(cfg Config, factory *ComponentFactory) (*jsonParse
 // different source paths always error (see internal.FlattenJSON).
 func (p *jsonParser) Parse(r io.Reader, filename string) (map[string]string, error) {
 	return p.structuredParseResult(r, filename, "JSON", func(data []byte) (map[string]string, error) {
-		return internal.FlattenJSON(data, p.flatten)
+		flat, err := internal.FlattenJSON(data, p.flatten)
+		return flat, p.canonicalVariablesError(err)
 	})
 }

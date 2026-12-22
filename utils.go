@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
@@ -99,9 +100,17 @@ func parseUint(s string, bits int) (uint64, error) {
 }
 
 // parseFloat64 parses a floating-point string with bounds checking.
+// Non-finite results are rejected: strconv.ParseFloat accepts the literal
+// spellings "NaN", "Inf", "+Inf", "-Infinity" (case-insensitive), while an
+// out-of-range numeral like "1e999" errors — the two spellings of the same
+// "value is not a finite float" condition previously disagreed, so
+// RATE=inf returned +Inf where RATE=1e999 fell back to the default. A
+// configuration library handing NaN/±Inf into business arithmetic is a
+// correctness hazard; callers who need those spellings can read the raw
+// string via GetString.
 func parseFloat64(s string) (float64, error) {
 	n, err := strconv.ParseFloat(internal.TrimSpace(s), 64)
-	if err != nil {
+	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) {
 		return 0, &ValidationError{
 			Field:   "float",
 			Value:   MaskSensitiveInString(s),
@@ -377,7 +386,7 @@ func UnmarshalMapWithConfig(cfg Config, data string, format ...FileFormat) (map[
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
-	parsers, cleanup, err := newOneShotParsers(cfg)
+	parsers, factory, cleanup, err := newOneShotParsers(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -394,6 +403,16 @@ func UnmarshalMapWithConfig(cfg Config, data string, format ...FileFormat) (map[
 
 	vars, err := p.Parse(strings.NewReader(data), "")
 	if err != nil {
+		return nil, err
+	}
+
+	// SECURITY: the same parse-boundary policy re-check file loading applies —
+	// see checkPolicyAtParseBoundary. A registered custom parser must not
+	// bypass the allowed/forbidden policy here either, so this result matches
+	// what a Loader built from the same Config would accept for a file. Runs
+	// BEFORE the Prefix filter: a document carrying a policy key fails
+	// closed, prefix or not.
+	if err := checkPolicyAtParseBoundary(factory, vars, ""); err != nil {
 		return nil, err
 	}
 
@@ -424,8 +443,10 @@ type multiDocumentYAMLParser interface {
 // APIs (UnmarshalMapWithConfig, UnmarshalYAMLDocumentsWithConfig): the same
 // construction path a Loader uses (New → buildComponentFactoryWithFS →
 // createParsers), so parsing behavior is identical to loading one file
-// through a Loader built from cfg. The returned cleanup releases the
-// parsers and the factory and must be deferred by the caller.
+// through a Loader built from cfg. The returned factory backs the
+// parse-boundary policy re-check the callers run on the parsed keys (see
+// checkPolicyAtParseBoundary); the returned cleanup releases the parsers
+// and the factory and must be deferred by the caller.
 //
 // Factory teardown is SKIPPED when cfg carries user-owned audit plumbing —
 // a CustomAuditor, or an AuditHandler the built-in auditor wraps. Factory.Close
@@ -434,7 +455,7 @@ type multiDocumentYAMLParser interface {
 // it as a side effect of returning dropped every later call's audit events
 // silently. Nothing leaks on the skip: the fallback handler is disposable,
 // and the parsers are closed by cleanup regardless.
-func newOneShotParsers(cfg Config) (map[FileFormat]EnvParser, func(), error) {
+func newOneShotParsers(cfg Config) (map[FileFormat]EnvParser, *ComponentFactory, func(), error) {
 	factory := cfg.buildComponentFactoryWithFS(cfg.FileSystem)
 	closeFactory := cfg.CustomAuditor == nil && cfg.AuditHandler == nil
 
@@ -443,9 +464,9 @@ func newOneShotParsers(cfg Config) (map[FileFormat]EnvParser, func(), error) {
 		if closeFactory {
 			_ = factory.Close() // best-effort cleanup of the audit handler
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return parsers, func() {
+	return parsers, factory, func() {
 		// Loader.Close's order: parsers first, then the factory.
 		closeParsers(parsers)
 		if closeFactory {
@@ -507,7 +528,7 @@ func UnmarshalYAMLDocumentsWithConfig(cfg Config, data string) ([]map[string]str
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
-	parsers, cleanup, err := newOneShotParsers(cfg)
+	parsers, factory, cleanup, err := newOneShotParsers(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -537,6 +558,15 @@ func UnmarshalYAMLDocumentsWithConfig(cfg Config, data string) ([]map[string]str
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	// SECURITY: the parse-boundary policy re-check per document, same as file
+	// loading — see checkPolicyAtParseBoundary. Runs BEFORE the Prefix
+	// filter: a document carrying a policy key fails closed, prefix or not.
+	for _, doc := range docs {
+		if err := checkPolicyAtParseBoundary(factory, doc, ""); err != nil {
+			return nil, err
+		}
 	}
 
 	// Apply the prefix filter per document with the same rule as file
@@ -578,10 +608,15 @@ type Unmarshaler interface {
 // Cyclic values (a pointer field reaching back into the value graph) are
 // rejected with a *MarshalError: nesting depth is capped instead of
 // recursing without bound.
+//
+// A Marshaler implementation that panics does not crash the process: the
+// panic is recovered and returned as an error, matching the library-wide
+// panic contract for user-supplied callbacks (see the package # Panic
+// Safety section).
 func MarshalStruct(v any) (map[string]string, error) {
 	// Check for Marshaler interface
 	if m, ok := v.(Marshaler); ok {
-		data, err := m.MarshalEnv()
+		data, err := safeMarshalEnv(m)
 		if err != nil {
 			return nil, err
 		}
@@ -590,6 +625,24 @@ func MarshalStruct(v any) (map[string]string, error) {
 	}
 
 	return internal.Struct(v, "")
+}
+
+// safeMarshalEnv invokes m.MarshalEnv with panic protection, mirroring
+// safeUnmarshalEnv for the Unmarshaler side (recovering.go) and the
+// safe* wrappers around encoding.TextMarshaler callbacks
+// (internal/marshal.go): user-supplied code panicking inside a library
+// entry point surfaces as an error from that call, never as a crash.
+// The component string carries the concrete type so the panic point stays
+// identifiable; panicError appends the stack, matching the library-wide
+// user-callback containment format.
+func safeMarshalEnv(m Marshaler) (data []byte, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			data = nil
+			err = internal.PanicError("MarshalEnv callback", r)
+		}
+	}()
+	return m.MarshalEnv()
 }
 
 // UnmarshalStruct parses a formatted string and populates the struct.
@@ -747,8 +800,12 @@ func parseSliceElement[T sliceElement](value string) (T, error) {
 		}
 		return any(b).(T), nil
 	case float64:
+		// Same non-finite rejection as parseFloat64: strconv accepts the
+		// literal spellings "inf"/"nan", and a slice element must not smuggle
+		// NaN/±Inf past the guard the scalar getter applies (GetSlice and
+		// GetFloat64 previously disagreed on the identical stored value).
 		n, e := strconv.ParseFloat(trimmed, 64)
-		if e != nil {
+		if e != nil || math.IsNaN(n) || math.IsInf(n, 0) {
 			return zero, &ValidationError{Field: "float", Value: MaskSensitiveInString(value), Message: "invalid float value"}
 		}
 		return any(n).(T), nil

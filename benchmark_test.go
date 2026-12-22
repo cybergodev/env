@@ -142,13 +142,12 @@ func BenchmarkParser(b *testing.B) {
 // a file on disk (the former Small/Medium functions as sub-benchmarks).
 func BenchmarkLoader_LoadFiles(b *testing.B) {
 	sizes := []struct {
-		name     string
-		numVars  int
-		maxVars  int // 0: keep the DefaultConfig value
-		benchTag string
+		name    string
+		numVars int
+		maxVars int // 0: keep the DefaultConfig value
 	}{
-		{"small", 10, 0, "small"},
-		{"medium", 100, 200, "medium"},
+		{"small", 10, 0},
+		{"medium", 100, 200},
 	}
 	for _, sz := range sizes {
 		b.Run(sz.name, func(b *testing.B) {
@@ -157,11 +156,27 @@ func BenchmarkLoader_LoadFiles(b *testing.B) {
 				cfg.MaxVariables = sz.maxVars
 			}
 
-			benchFile := "bench_loader_" + sz.benchTag + ".env"
+			// b.TempDir keeps the benchmark fixture out of the package
+			// working directory (the only file-writing benchmark in the suite).
+			// The chdir is required on Windows: the library's file-access
+			// security rejects absolute drive-letter paths BY DESIGN, and
+			// b.TempDir() is absolute there — the previous absolute fixture
+			// path made this benchmark fail before it could measure anything.
+			// Sub-benchmarks run sequentially, so the cwd switch cannot race.
+			dir := b.TempDir()
+			cwd, err := os.Getwd()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := os.Chdir(dir); err != nil {
+				b.Fatal(err)
+			}
+			b.Cleanup(func() { _ = os.Chdir(cwd) }) // best-effort restore
+
+			benchFile := "bench_loader_" + sz.name + ".env"
 			if err := os.WriteFile(benchFile, []byte(generateEnvContent(sz.numVars)), 0600); err != nil {
 				b.Fatal(err)
 			}
-			defer func() { _ = os.Remove(benchFile) }() // best-effort cleanup
 
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -265,19 +280,29 @@ func BenchmarkLineParser(b *testing.B) {
 		{"simple", "KEY=value", false},
 		{"quoted", `KEY="value with spaces and \"escapes\""`, false},
 		{"export", "export KEY=value", true},
+		// Prose line (no separator): exercises the audit-disabled skip of the
+		// masked-line construction — with auditing off the masked copy
+		// (~190-pattern scan) was built per line and discarded by the no-op
+		// auditor. The -audit-on twin measures the same line with
+		// LineParserConfig.AuditEnabled true (eager masking) so the same
+		// binary shows both sides of the skip.
+		{"prose", "see the documentation for details", false},
+		{"prose-audit-on", "see the documentation for details", false},
 	}
 	for _, tt := range lines {
 		b.Run(tt.name, func(b *testing.B) {
 			cfg := internal.LineParserConfig{
 				AllowExportPrefix: tt.allowExportPrefix,
 				AllowYamlSyntax:   false,
+				AuditEnabled:      strings.HasSuffix(tt.name, "-audit-on"),
 			}
-			// MaxKeyLength must be positive: the validator is fail-closed on
-			// a zero config, so the previous zero-value setup rejected every
-			// non-empty key and the benchmark silently measured the error
-			// path (one ValidationError allocation per line) instead of the
-			// parse path. 512 matches DefaultConfig.
-			validator := internal.NewValidator(internal.ValidatorConfig{MaxKeyLength: 512})
+			// MaxKeyLength AND MaxValueLength must be positive: the validator
+			// is fail-closed on a zero config, so a zero MaxValueLength makes
+			// `len(value) > 0` reject every non-empty value and the benchmark
+			// silently measured the error path (a ValidationError allocation
+			// plus SanitizeForLog masking per line) instead of the parse path.
+			// 512 matches DefaultConfig.
+			validator := internal.NewValidator(internal.ValidatorConfig{MaxKeyLength: 512, MaxValueLength: 512})
 			auditor := internal.NewAuditor(internal.NewNopHandler(), nil, nil, false)
 			expander := internal.NewExpander(internal.ExpanderConfig{})
 			lp := internal.NewLineParser(cfg, validator, auditor, expander)
@@ -295,84 +320,50 @@ func BenchmarkLineParser(b *testing.B) {
 // Expander Benchmarks
 // ============================================================================
 
-func BenchmarkExpander_NoVariables(b *testing.B) {
-	input := "This is a simple string with no variables"
-	expander := internal.NewExpander(internal.ExpanderConfig{
-		MaxDepth: 5,
-		Lookup:   func(key string) (string, bool) { return "", false },
-		Mode:     internal.ModeEnv,
-	})
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = expander.Expand(input) // benchmark measures the call; result unused
-	}
-}
-
-func BenchmarkExpander_SingleVariable(b *testing.B) {
-	input := "$VAR"
-	expander := internal.NewExpander(internal.ExpanderConfig{
-		MaxDepth: 5,
-		Lookup:   func(key string) (string, bool) { return "value", true },
-		Mode:     internal.ModeEnv,
-	})
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = expander.Expand(input) // benchmark measures the call; result unused
-	}
-}
-
-func BenchmarkExpander_BracedVariable(b *testing.B) {
-	input := "${VAR}"
-	expander := internal.NewExpander(internal.ExpanderConfig{
-		MaxDepth: 5,
-		Lookup:   func(key string) (string, bool) { return "value", true },
-		Mode:     internal.ModeEnv,
-	})
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = expander.Expand(input) // benchmark measures the call; result unused
-	}
-}
-
-func BenchmarkExpander_MultipleVariables(b *testing.B) {
-	input := "prefix_${VAR1}_middle_${VAR2}_suffix_${VAR3}"
-	// Pre-compute lookup values to avoid fmt.Sprintf overhead in benchmark
+// BenchmarkExpander measures Expand across the reference input shapes: no
+// variables, single unbraced/braced references, multiple references, and a
+// default-value reference (ModeAll).
+func BenchmarkExpander(b *testing.B) {
 	lookupValues := map[string]string{
 		"VAR1": "VAR1_value",
 		"VAR2": "VAR2_value",
 		"VAR3": "VAR3_value",
 	}
-	expander := internal.NewExpander(internal.ExpanderConfig{
-		MaxDepth: 5,
-		Lookup: func(key string) (string, bool) {
-			if v, ok := lookupValues[key]; ok {
-				return v, true
-			}
-			return "", false
-		},
-		Mode: internal.ModeEnv,
-	})
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = expander.Expand(input) // benchmark measures the call; result unused
+	multiLookup := func(key string) (string, bool) {
+		if v, ok := lookupValues[key]; ok {
+			return v, true
+		}
+		return "", false
 	}
-}
+	valueLookup := func(string) (string, bool) { return "value", true }
+	missLookup := func(string) (string, bool) { return "", false }
 
-func BenchmarkExpander_WithDefault(b *testing.B) {
-	input := "${VAR:-default_value}"
-	expander := internal.NewExpander(internal.ExpanderConfig{
-		MaxDepth: 5,
-		Lookup:   func(key string) (string, bool) { return "", false },
-		Mode:     internal.ModeAll,
-	})
+	benches := []struct {
+		name   string
+		input  string
+		lookup func(string) (string, bool)
+		mode   internal.Mode
+	}{
+		{"no variables", "This is a simple string with no variables", missLookup, internal.ModeEnv},
+		{"single variable", "$VAR", valueLookup, internal.ModeEnv},
+		{"braced variable", "${VAR}", valueLookup, internal.ModeEnv},
+		{"multiple variables", "prefix_${VAR1}_middle_${VAR2}_suffix_${VAR3}", multiLookup, internal.ModeEnv},
+		{"with default", "${VAR:-default_value}", missLookup, internal.ModeAll},
+	}
 
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		_, _ = expander.Expand(input) // benchmark measures the call; result unused
+	for _, bb := range benches {
+		b.Run(bb.name, func(b *testing.B) {
+			expander := internal.NewExpander(internal.ExpanderConfig{
+				MaxDepth: 5,
+				Lookup:   bb.lookup,
+				Mode:     bb.mode,
+			})
+
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_, _ = expander.Expand(bb.input) // benchmark measures the call; result unused
+			}
+		})
 	}
 }
 

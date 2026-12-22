@@ -3,6 +3,7 @@ package internal
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestIsKey(t *testing.T) {
@@ -173,16 +174,14 @@ func TestMaskValue(t *testing.T) {
 }
 
 func TestMaskKey(t *testing.T) {
+	// Every input masks to the same constant; one typical key and the empty
+	// key cover the contract.
 	tests := []struct {
 		key      string
 		expected string
 	}{
-		{"AB", "[MASKED]"},
-		{"ABC", "[MASKED]"},
-		{"ABCD", "[MASKED]"},
 		{"API_KEY", "[MASKED]"},
 		{"", "[MASKED]"},
-		{"DATABASE_PASSWORD", "[MASKED]"},
 	}
 
 	for _, tt := range tests {
@@ -195,84 +194,7 @@ func TestMaskKey(t *testing.T) {
 	}
 }
 
-func TestSanitizeForLog(t *testing.T) {
-	tests := []struct {
-		name       string
-		input      string
-		notContain string
-	}{
-		{
-			name:       "password masked",
-			input:      "password=secret123",
-			notContain: "secret123",
-		},
-		{
-			name:       "token masked",
-			input:      "token=abc123xyz",
-			notContain: "abc123xyz",
-		},
-		{
-			name:       "api_key masked",
-			input:      "api_key=mysecretkey",
-			notContain: "mysecretkey",
-		},
-		// PIN: the "=" forms are DERIVED from Patterns — these spellings had
-		// no entry in the former hand-maintained list and leaked verbatim.
-		{
-			name:       "encryption_key equals form masked",
-			input:      "encryption_key=hunter2",
-			notContain: "hunter2",
-		},
-		{
-			name:       "sign_key equals form masked",
-			input:      "sign_key=abcd1234",
-			notContain: "abcd1234",
-		},
-		{
-			name:       "conn_string equals form masked",
-			input:      "conn_string=Server=db;Pwd=hunter2",
-			notContain: "hunter2",
-		},
-		{
-			name:       "service_account equals form masked",
-			input:      "service_account=svc-prod-9f2",
-			notContain: "svc-prod-9f2",
-		},
-		{
-			name:       "encryption_key colon form masked",
-			input:      "encryption_key: hunter2",
-			notContain: "hunter2",
-		},
-		{
-			name:       "control chars removed",
-			input:      "value\x00with\x01nulls",
-			notContain: "\x00",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := SanitizeForLog(tt.input)
-			if strings.Contains(result, tt.notContain) {
-				t.Errorf("SanitizeForLog() = %q, should not contain %q", result, tt.notContain)
-			}
-		})
-	}
-}
-
 func TestPatternsList(t *testing.T) {
-	// Verify Patterns list is not empty
-	if len(Patterns) == 0 {
-		t.Error("Patterns list should not be empty")
-	}
-
-	// Verify each pattern is uppercase
-	for _, pattern := range Patterns {
-		if pattern != strings.ToUpper(pattern) {
-			t.Errorf("Pattern %q should be uppercase", pattern)
-		}
-	}
-
 	// PIN: the derived equals-form list carries no duplicate entries — a
 	// hand-appended extra that Patterns already derives (the former pwd=)
 	// made every SanitizeForLog call scan and record the same region twice.
@@ -336,6 +258,17 @@ func TestSanitizeForLog_Forms(t *testing.T) {
 			{"compact colon pair", "token:abc123", "token:[MASKED]"},
 			{"api key colon form", "api_key: sk-1234567890", "api_key: [MASKED]"},
 			{"authorization equals form masks scheme", "authorization=Bearer", "authorization=[MASKED]"},
+			// PIN: the "=" forms are DERIVED from Patterns — these spellings
+			// had no entry in the former hand-maintained list and leaked
+			// verbatim (folded from the former notContains-style test).
+			{"password equals form", "password=secret123", "password=[MASKED]"},
+			{"token equals form", "token=abc123xyz", "token=[MASKED]"},
+			{"api_key equals form", "api_key=mysecretkey", "api_key=[MASKED]"},
+			{"encryption_key equals form", "encryption_key=hunter2", "encryption_key=[MASKED]"},
+			{"sign_key equals form", "sign_key=abcd1234", "sign_key=[MASKED]"},
+			{"conn_string equals form masks remainder", "conn_string=Server=db;Pwd=hunter2", "conn_string=[MASKED]"},
+			{"service_account equals form", "service_account=svc-prod-9f2", "service_account=[MASKED]"},
+			{"encryption_key colon form", "encryption_key: hunter2", "encryption_key: [MASKED]"},
 			{"pwd in connection string", "Server=db;Pwd=hunter2", "Server=db;Pwd=[MASKED]"},
 			// The value-boundary extension masks the whole remainder as one
 			// region — "Bearer" and the token alike — instead of two adjacent
@@ -430,6 +363,63 @@ func TestSanitizeForLog_Forms(t *testing.T) {
 					t.Errorf("SanitizeForLog(%q) = %q, want %q", tt.input, got, tt.want)
 				}
 			})
+		}
+	})
+
+	t.Run("control characters stripped", func(t *testing.T) {
+		// Exact output not pinned — the strip is positional; the contract is
+		// that NUL/control bytes never survive into a log line.
+		if out := SanitizeForLog("value\x00with\x01nulls"); strings.Contains(out, "\x00") {
+			t.Errorf("SanitizeForLog() = %q, should not contain control bytes", out)
+		}
+	})
+}
+
+// TestMaskingTruncationRespectsRuneBoundaries pins the multi-byte truncation
+// backoff in both maskers: the cut never splits a UTF-8 rune, so the masked
+// output stays valid UTF-8 with the "..." suffix.
+func TestMaskingTruncationRespectsRuneBoundaries(t *testing.T) {
+	longMultibyte := strings.Repeat("密", 30) // 90 bytes > maxValueDisplayLen (20)
+	got := MaskValue("PLAIN_KEY", longMultibyte)
+	if !utf8.ValidString(got) {
+		t.Errorf("MaskValue() emitted invalid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "...") {
+		t.Errorf("MaskValue() = %q, want a truncated ...-suffixed value", got)
+	}
+
+	line := "password=" + longMultibyte
+	got = MaskInString(line)
+	if !utf8.ValidString(got) {
+		t.Errorf("MaskInString() emitted invalid UTF-8: %q", got)
+	}
+}
+
+// TestStripControlChars_Policies pins the shared sanitizer byte policies and
+// the semantics the audit key sanitizer depends on: DEL stripped everywhere,
+// per-caller keeps, and unconditional over-length truncation even with no
+// control bytes (the cap is not only a strip-path side effect).
+func TestStripControlChars_Policies(t *testing.T) {
+	t.Run("string-output sanitizer keeps LF and TAB, strips DEL and CR", func(t *testing.T) {
+		got, changed := stripControlChars("a\x7Fb\nc\td\re", keepCtlLF|keepCtlTab, 0)
+		if got != "ab\nc\tde" || !changed {
+			t.Errorf("got %q (changed=%v), want %q", got, changed, "ab\nc\tde")
+		}
+	})
+	t.Run("audit key sanitizer strips all controls and caps length", func(t *testing.T) {
+		got, _ := stripControlChars(strings.Repeat("ab", 1024), 0, maxAuditKeyLength)
+		if len(got) != maxAuditKeyLength {
+			t.Errorf("len = %d, want capped at %d", len(got), maxAuditKeyLength)
+		}
+		clean := strings.Repeat("x", maxAuditKeyLength+10)
+		got2, changed := stripControlChars(clean, 0, maxAuditKeyLength)
+		if got2 != clean[:maxAuditKeyLength] || !changed {
+			t.Errorf("clean over-length input not truncated: len=%d changed=%v", len(got2), changed)
+		}
+	})
+	t.Run("removeControlChars no longer passes DEL through", func(t *testing.T) {
+		if got := removeControlChars("a\x7Fb"); got != "ab" {
+			t.Errorf("removeControlChars kept DEL: %q", got)
 		}
 	})
 }

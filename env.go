@@ -53,7 +53,7 @@
 //
 //	sv := loader.GetSecure("API_KEY")
 //	if sv != nil {
-//	    defer sv.Release()
+//	    defer sv.Close()
 //	    data := sv.Bytes()
 //	    // use data securely
 //	    env.ClearBytes(data)
@@ -220,6 +220,9 @@ type Loader struct {
 	// the assertion result is equivalent to re-asserting per call.
 	setKeyCap   setKeyValidator
 	basicValCap basicValueValidator
+	// takeFailure mirrors auditCheckFailClosed's TakeFailure probe, cached at
+	// construction for the same reason as the validator capabilities above.
+	takeFailure interface{ TakeFailure() error }
 }
 
 // Compile-time check that Loader implements EnvLoader.
@@ -266,15 +269,17 @@ func (l *Loader) enterWrite() error {
 // exitWrite releases the write lock.
 func (l *Loader) exitWrite() { l.mu.Unlock() }
 
-// cleanupOnError closes the loader if cleanup is true, logging any close error.
-// Returns the original error regardless of cleanup outcome.
+// cleanupOnError closes the loader if cleanup is true. Returns the original
+// error regardless of cleanup outcome.
 func (l *Loader) cleanupOnError(err error, cleanup bool) error {
 	if !cleanup {
 		return err
 	}
-	if closeErr := l.Close(); closeErr != nil {
-		_ = l.factory.Auditor().LogError(internal.ActionError, "", "cleanup failed: "+closeErr.Error())
-	}
+	// Close() disables the BUILT-IN auditor before returning, so the
+	// LogError this path used to attempt after Close was a guaranteed no-op
+	// on the default configuration; a custom auditor's close failure surfaces
+	// through the returned error instead.
+	_ = l.Close()
 	return err
 }
 
@@ -282,7 +287,12 @@ func (l *Loader) cleanupOnError(err error, cleanup bool) error {
 //
 // BEHAVIOR:
 //   - Does NOT set the package-level default loader
-//   - Does NOT auto-apply to os.Environ (unless cfg.AutoApply = true)
+//   - Does NOT auto-apply to os.Environ (unless cfg.AutoApply = true).
+//     If an auto-apply (or Apply) fails midway, keys already written stay
+//     in the process environment — on a constructor failure the loader is
+//     torn down, so its appliedKeys tracking is gone and those residual
+//     keys can no longer be unset through this library. Documented
+//     partial-application semantics, not a rollback
 //   - With no Config (or a fully zero one) it uses DefaultConfig, whose
 //     Filenames is [".env"] — an empty loader requires clearing Filenames
 //     explicitly; a partially-set Config is NOT auto-completed (see below)
@@ -348,12 +358,11 @@ func New(cfg ...Config) (*Loader, error) {
 	// Create parsers using registry
 	parsers, err := createParsers(c, factory)
 	if err != nil {
-		if closeErr := factory.Close(); closeErr != nil {
-			// Log close error via factory's auditor if available
-			if aud := factory.Auditor(); aud != nil {
-				_ = aud.LogError(internal.ActionError, "", "factory cleanup failed: "+closeErr.Error())
-			}
-		}
+		// Close() disables the factory's BUILT-IN auditor, so the LogError
+		// this path used to attempt after Close was a guaranteed no-op on the
+		// default configuration; a custom auditor's close failure surfaces
+		// through the returned error instead.
+		_ = factory.Close()
 		return nil, err
 	}
 
@@ -372,6 +381,9 @@ func New(cfg ...Config) (*Loader, error) {
 	}
 	if bv, ok := factory.Validator().(basicValueValidator); ok {
 		loader.basicValCap = bv
+	}
+	if t, ok := factory.Auditor().(interface{ TakeFailure() error }); ok {
+		loader.takeFailure = t
 	}
 
 	// Auto-load files if Filenames is configured
@@ -472,23 +484,52 @@ func (l *Loader) loadFilesInternal(filenames []string, cleanupOnErr bool) error 
 // auditCheckFailClosed surfaces a latched audit failure when the loader is
 // configured with AuditFailClosed (GEN-001). The built-in auditor latches
 // the first handler failure; a CustomAuditor participates by implementing
-// TakeFailure() error, which is detected via interface assertion so the
-// AuditLogger interface itself stays unchanged. Checked at the end of
+// TakeFailure() error (the capability was resolved once at construction, so
+// the AuditLogger interface itself stays unchanged). Checked at the end of
 // top-level mutating operations so a lost audit trail fails the operation
 // that caused it. With concurrent operations the latched failure is
 // delivered to whichever operation checks first — signaling is best-effort,
 // not exactly-once.
 func (l *Loader) auditCheckFailClosed() error {
-	if !l.config.AuditFailClosed {
+	if !l.config.AuditFailClosed || l.takeFailure == nil {
 		return nil
 	}
-	taker, ok := l.factory.Auditor().(interface{ TakeFailure() error })
-	if !ok {
-		return nil
-	}
-	if err := taker.TakeFailure(); err != nil {
+	if err := l.takeFailure.TakeFailure(); err != nil {
 		return fmt.Errorf("%w: audit event lost while fail-closed auditing was enabled: %v",
 			ErrAuditFailed, err)
+	}
+	return nil
+}
+
+// checkPolicyAtParseBoundary re-runs the allowed/forbidden key policy on
+// every key a parser returned, at the boundary where parsed keys enter the
+// library's data flow: file loading (into the store, and via Apply into the
+// process environment) and the string-parse APIs (into the result map a
+// caller treats as trusted). File loading and the one-shot APIs share this
+// single implementation so the two layers cannot drift.
+//
+// SECURITY: every built-in parser enforces the allowed/forbidden key policy
+// itself (.env per line, JSON/YAML in validateResult, the expansion pass on
+// ':=' write-backs), but a REGISTERED CUSTOM PARSER owns its own validation
+// and could return policy keys (PATH, LD_PRELOAD, ...). Re-running the
+// policy-only check here is format-neutral (the .env and structured key
+// shapes differ, so the full key rule cannot be shared at this boundary) and
+// follows the same capability convention as the structured parsers:
+// validators without ValidateKeyPolicy opt out. The check covers every key
+// of the parsed map (also those a Prefix filter would drop — a document
+// carrying a policy key fails closed, prefix or not). Cost is one
+// ToUpperASCII + map probe per key, on an operation dominated by file I/O
+// and parsing.
+func checkPolicyAtParseBoundary(factory *ComponentFactory, vars map[string]string, filename string) error {
+	pv, hasPolicy := factory.Validator().(keyPolicyValidator)
+	if !hasPolicy {
+		return nil
+	}
+	for key := range vars {
+		if err := pv.ValidateKeyPolicy(key); err != nil {
+			_ = factory.Auditor().LogError(internal.ActionParse, key, "key rejected by policy at parse boundary")
+			return newParseError(filename, 0, key, err)
+		}
 	}
 	return nil
 }
@@ -536,6 +577,13 @@ func (l *Loader) loadFileLocked(filename string) error {
 		}
 		return newFileError(filename, "open", err)
 	}
+	// A custom FileSystem returning (nil, nil) would otherwise nil-panic in
+	// the Stat below (and in the deferred Close). The panic-containment layer
+	// guards component METHOD panics; a nil file is a bad RETURN VALUE, a
+	// different contract breach — fail closed with a FileError instead.
+	if file == nil {
+		return newFileError(filename, "open", fmt.Errorf("file system implementation returned a nil file without an error"))
+	}
 	defer func() { _ = file.Close() }() // read-only handle; close error is not actionable
 
 	// Get file info for size check
@@ -570,6 +618,13 @@ func (l *Loader) loadFileLocked(filename string) error {
 
 	vars, err := parser.Parse(file, filename)
 	if err != nil {
+		return err
+	}
+
+	// SECURITY: loader-boundary policy re-check — see
+	// checkPolicyAtParseBoundary for the full rationale. File loading and the
+	// string-parse APIs share this single implementation.
+	if err := checkPolicyAtParseBoundary(l.factory, vars, filename); err != nil {
 		return err
 	}
 
@@ -863,9 +918,10 @@ func (l *Loader) set(key, value string) error {
 		}
 		if err := l.fs.Setenv(key, value); err != nil {
 			// Mirror applyLocked: the os-level failure reaches the audit
-			// stream, not only the returned error.
+			// stream, not only the returned error, and the error names the
+			// (masked) key the way applyLocked and Delete do.
 			_ = l.factory.Auditor().LogError(internal.ActionSet, key, err.Error())
-			return fmt.Errorf("failed to set environment: %w", err)
+			return fmt.Errorf("failed to set %s: %w", MaskKey(key), err)
 		}
 		l.vars.Set(key, value)
 		if l.config.AuditEnabled {
@@ -901,8 +957,11 @@ func (l *Loader) Delete(key string) error {
 	}
 	defer l.exitWrite()
 
+	// Audit only keys that actually existed: the API stays idempotent, but a
+	// delete of an absent key must not record a successful deletion.
+	existed := l.vars.Has(key)
 	l.vars.Delete(key)
-	if l.config.AuditEnabled {
+	if existed && l.config.AuditEnabled {
 		_ = l.factory.Auditor().Log(internal.ActionDelete, key, "deleted", true)
 	}
 
@@ -1050,6 +1109,15 @@ func validateFilePath(filename string) error {
 // based on files outside the injected boundary. For an injected FS its own
 // Open is the final arbiter of what exists; the SecureReader limits remain
 // as defense in depth either way.
+//
+// CONTRACT CAVEAT: the OS-vs-injected decision is a TYPE assertion, not a
+// behavioral probe. A custom FileSystem that merely wraps the os package
+// (adding logging, rate limiting, etc.) is classified as injected and gets
+// only the static path rules — its Open may still follow real-disk symlinks
+// that EvalSymlinks-based validation would have caught, so a wrapper must
+// either treat its paths as trusted or re-run env-level validation itself.
+// The static rules still reject traversal, absolute paths, UNC, reserved
+// device names and control characters for every FS.
 func validateFilePathForFS(filename string, fs FileSystem) error {
 	if isOSFileSystem(fs) {
 		return validateFilePath(filename)
@@ -1058,11 +1126,19 @@ func validateFilePathForFS(filename string, fs FileSystem) error {
 }
 
 // isOSFileSystem reports whether fs, after unwrapping the panic-containment
-// layer (see recovering.go), is the real OS file system.
+// layer (see recovering.go), is the real OS file system. Both the value and
+// the pointer form match: OSFileSystem's methods have value receivers, so
+// &OSFileSystem{} satisfies FileSystem too, and failing to recognize it used
+// to classify the REAL OS file system as injected — downgrading path
+// validation to the static rules while Open still followed real-disk
+// symlinks, silently disabling the symlink-escape check.
 func isOSFileSystem(fs FileSystem) bool {
 	if wrapped, ok := fs.(*recoveringFileSystem); ok {
 		fs = wrapped.FileSystem
 	}
-	_, ok := fs.(OSFileSystem)
-	return ok
+	switch fs.(type) {
+	case OSFileSystem, *OSFileSystem:
+		return true
+	}
+	return false
 }
